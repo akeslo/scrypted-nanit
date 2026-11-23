@@ -14,6 +14,22 @@ const { log, deviceManager, mediaManager } = sdk;
 // Scrypted host is restarted. Bound every request instead.
 const NANIT_REQUEST_TIMEOUT_MS = 15000;
 
+// Automatic logins pause this long after Nanit answers 429 with no Retry-After.
+const LOGIN_RATE_LIMIT_PAUSE_MS = 30 * 60 * 1000;
+// ...and this long after any other failure that is not a credential refusal.
+const LOGIN_ERROR_PAUSE_MS = 5 * 60 * 1000;
+const MFA_PENDING = 'Nanit sent a two factor code. Enter it under Two Factor Code, or save the password to get a new one.';
+
+export function retryAfterMs(header: any): number | undefined {
+    if (header === undefined || header === null || header === '')
+        return undefined;
+    const seconds = Number(header);
+    if (Number.isFinite(seconds) && seconds >= 0)
+        return seconds * 1000;
+    const at = Date.parse(String(header));
+    return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
+}
+
 
 class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, VideoCamera, MotionSensor, BinarySensor {
     private motionTimeoutId: NodeJS.Timeout | null = null;
@@ -186,6 +202,15 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
     // and the loser gets rejected -- which discards the stored credentials and drops
     // the user back to a full email/password + MFA login for no reason.
     private loginInFlight: Promise<void> | null = null;
+    // Automatic logins (snapshots, streams, startup sync) must not hammer Nanit's
+    // /login. Every HA snapshot used to call it again after a failure, which kept
+    // Nanit answering 429 for good and, mid two-factor, minted a fresh code (and a
+    // fresh mfa_token) per snapshot so the code the user typed was always stale.
+    // Until this time (ms epoch; Infinity = until the user acts) automatic callers
+    // get loginBlockedReason instead of a request. Only a user action clears it:
+    // saving the email or password, or entering a two factor code.
+    loginBlockedUntil = 0;
+    loginBlockedReason = '';
     // Event-stream subscription (motion/cry via ActionCable), keyed by baby_uid, so
     // repeated syncDevices() calls don't open a second socket per baby. Best-effort:
     // this is wired against Nanit's undocumented "cable" websocket, has not been
@@ -318,6 +343,13 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
             title: 'expiration',
             onPut: async () => this.syncDevices(0),
         },
+        loginStatus: {
+            title: 'Login Status',
+            description: 'Why the plugin is or is not signed in to Nanit. Saving the email or password retries at once.',
+            readonly: true,
+            noStore: true,
+            mapGet: () => this.loginStatusText(),
+        },
         motionTimeoutMs: {
             title: 'Motion Sensor Timeout (ms)',
             description: 'How long (in milliseconds) to keep motion/binary sensor states active after an event before resetting them. Default: 10000 (10 seconds).',
@@ -385,9 +417,49 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
         return Promise.resolve();
     }
 
+    loginStatusText(): string {
+        if (this.access_token)
+            return 'Signed in';
+        if (this.loginBlockedUntil > Date.now())
+            return this.loginBlockedReason;
+        return 'Not signed in';
+    }
+
+    blockAutomaticLogin(ms: number, reason: string) {
+        this.loginBlockedUntil = Date.now() + ms;
+        this.loginBlockedReason = reason;
+        this.console.log("automatic logins paused: " + reason);
+    }
+
+    clearLoginBlock() {
+        this.loginBlockedUntil = 0;
+        this.loginBlockedReason = '';
+    }
+
+    // How long to leave Nanit alone after a /login that failed without an mfa
+    // challenge. A wrong email/password or an account lock stays until the user
+    // fixes the settings: retrying the same credentials only extends the lock.
+    blockForLoginError(error: any) {
+        const status = error?.response?.status;
+        if (status === 429) {
+            const ms = retryAfterMs(error.response.headers?.['retry-after']) ?? LOGIN_RATE_LIMIT_PAUSE_MS;
+            this.blockAutomaticLogin(ms, 'Nanit is rate limiting sign-ins (429). Paused until '
+                + new Date(Date.now() + ms).toLocaleTimeString() + ', or save the password to try now.');
+        } else if (status === 401 || status === 403 || status === 422) {
+            this.blockAutomaticLogin(Infinity, 'Nanit refused the email or password (' + status + '). Save them again to retry.');
+        } else {
+            this.blockAutomaticLogin(LOGIN_ERROR_PAUSE_MS, 'Nanit login failed (' + (status ?? (error?.message || 'no response'))
+                + '). Retrying automatically after ' + new Date(Date.now() + LOGIN_ERROR_PAUSE_MS).toLocaleTimeString() + '.');
+        }
+    }
+
     async clearAndTrySyncDevices() {
         // Clear stored tokens and re-sync devices when user credentials change.
+        // A user action: lift any pause on automatic logins and drop a pending
+        // challenge, so this attempt mints a fresh one.
         this.console.log("clearAndTrySyncDevices called");
+        this.clearLoginBlock();
+        this.mfa_token = '';
         this.access_token = '';
         await this.settingsStorage.putSetting("access_token", '');
         this.closeAllEventSockets();
@@ -513,6 +585,10 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
         }
 
         if (!twoFactorCode || !this.mfa_token) {
+            if (!twoFactorCode && this.loginBlockedUntil > Date.now()) {
+                this.console.log("not calling the login api: " + this.loginBlockedReason);
+                throw new Error(this.loginBlockedReason);
+            }
             this.console.log("calling the login api without mfa. will need to call again to get access/refresh token");
             try {
                 const response = await axios.post("https://api.nanit.com/login", { "email": email, "password": password }, config);
@@ -524,6 +600,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                 if (response.data?.access_token) {
                     this.console.log("Login successful without an mfa challenge. Storing tokens.")
                     this.failedCount = 0;
+                    this.clearLoginBlock();
                     this.mfa_token = '';
                     this.access_token = response.data.access_token;
                     await this.settingsStorage.putSetting("access_token", response.data.access_token)
@@ -533,6 +610,8 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                 }
                 this.console.log("Login successful. setting mfa token and will recall login")
                 this.mfa_token = response.data.mfa_token;
+                if (this.mfa_token)
+                    this.blockAutomaticLogin(Infinity, MFA_PENDING);
                 // If the user supplied a code, we only came here to (re)acquire the
                 // mfa_token -- fall through and spend the code now. Returning here
                 // discarded it, and the caller then reported "enter the Two Factor
@@ -543,6 +622,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
             } catch (error: any) {
                 if (error.response?.data?.mfa_token) {
                     this.mfa_token = error.response.data.mfa_token;
+                    this.blockAutomaticLogin(Infinity, MFA_PENDING);
                     this.console.log("received an mfa challenge from the email/pass login; awaiting two factor code")
                     if (!twoFactorCode)
                         return;
@@ -552,6 +632,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                     // nothing for the caller to proceed with -- surface it instead of
                     // resolving and letting the next API call fail with a bare 401.
                     this.console.log("Failed to talk to nanit: " + (error?.message || error));
+                    this.blockForLoginError(error);
                     throw new Error("Nanit login failed: " + (error?.message || error));
                 }
             }
@@ -561,6 +642,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
 
         return axios.post("https://api.nanit.com/login", { "email": email, "password": password, "mfa_token": this.mfa_token, "mfa_code": twoFactorCode }, config).then(async (response) => {
             this.failedCount = 0;
+            this.clearLoginBlock();
             this.console.log("response from email/pass/mfa login. Received new access token and refresh token")
             // An mfa_token is single-use. Keeping the spent one meant the guard above
             // ("!twoFactorCode || !this.mfa_token") saw a truthy mfa_token on the next

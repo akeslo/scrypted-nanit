@@ -122,6 +122,12 @@ function createPluginHarness(storageInitial: Record<string, any> = {}) {
         mfa_token: '',
         failedCount: 0,
         loginInFlight: null,
+        loginBlockedUntil: 0,
+        loginBlockedReason: '',
+        blockAutomaticLogin: (NanitCameraPlugin.prototype as any).blockAutomaticLogin,
+        blockForLoginError: (NanitCameraPlugin.prototype as any).blockForLoginError,
+        clearLoginBlock: (NanitCameraPlugin.prototype as any).clearLoginBlock,
+        loginStatusText: (NanitCameraPlugin.prototype as any).loginStatusText,
         // clearAndLogin()/clearAndTrySyncDevices() both call closeAllEventSockets(),
         // which iterates this map -- needs to exist on the harness even though no
         // test here opens a real socket.
@@ -375,6 +381,8 @@ describe('NanitCameraPlugin.tryLogin', () => {
                 .mockResolvedValueOnce({ data: { mfa_token: 'mfa-2' } });
 
             await harness.tryLogin();
+            // A pending challenge pauses automatic logins; a user action lifts it.
+            harness.clearLoginBlock();
             await harness.tryLogin();
 
             expect(mockedAxios.post).toHaveBeenCalledTimes(2);
@@ -562,7 +570,7 @@ describe('NanitCameraPlugin.syncDevices', () => {
             }),
         );
         expect(fakeDeviceManager.onDevicesChanged).toHaveBeenCalledTimes(1);
-        const [{ devices }] = fakeDeviceManager.onDevicesChanged.mock.calls[0];
+        const [{ devices }] = (fakeDeviceManager.onDevicesChanged.mock.calls as any[])[0];
         expect(devices).toHaveLength(2);
         expect(devices[0]).toEqual(
             expect.objectContaining({
@@ -1278,5 +1286,86 @@ describe('NanitCameraDevice trigger timers', () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+});
+
+
+describe('NanitCameraPlugin — automatic logins back off', () => {
+    beforeEach(() => {
+        mockedAxios.get.mockReset();
+        mockedAxios.post.mockReset();
+    });
+    const creds = { email: 'parent@example.com', password: 'hunter2' };
+    const http = (status: number, headers: Record<string, string> = {}) =>
+        Object.assign(new Error('Request failed with status code ' + status), { response: { status, headers, data: {} } });
+
+    it('stops calling /login after a 429 until the pause ends', async () => {
+        const { harness } = createPluginHarness(creds);
+        mockedAxios.post.mockRejectedValueOnce(http(429));
+        await expect(harness.tryLogin()).rejects.toThrow('Nanit login failed');
+        await expect(harness.tryLogin()).rejects.toThrow('rate limiting');
+        await expect(harness.tryLogin()).rejects.toThrow('rate limiting');
+        expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+        expect(harness.loginBlockedUntil - Date.now()).toBeGreaterThan(29 * 60 * 1000);
+        expect(harness.loginStatusText()).toContain('rate limiting');
+    });
+
+    it('honours Retry-After on a 429', async () => {
+        const { harness } = createPluginHarness(creds);
+        mockedAxios.post.mockRejectedValueOnce(http(429, { 'retry-after': '120' }));
+        await expect(harness.tryLogin()).rejects.toThrow();
+        const left = harness.loginBlockedUntil - Date.now();
+        expect(left).toBeGreaterThan(110 * 1000);
+        expect(left).toBeLessThanOrEqual(120 * 1000);
+    });
+
+    it('never retries refused credentials on its own', async () => {
+        const { harness } = createPluginHarness(creds);
+        mockedAxios.post.mockRejectedValueOnce(http(401));
+        await expect(harness.tryLogin()).rejects.toThrow();
+        expect(harness.loginBlockedUntil).toBe(Infinity);
+        await expect(harness.tryLogin()).rejects.toThrow('refused the email or password');
+        expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for the two factor code instead of asking Nanit for a new one on every snapshot', async () => {
+        const { harness } = createPluginHarness(creds);
+        mockedAxios.post.mockRejectedValueOnce({ response: { status: 482, data: { mfa_token: 'challenge-1' } } });
+        await harness.tryLogin();
+        await expect(harness.tryLogin()).rejects.toThrow('two factor code');
+        await expect(harness.tryLogin()).rejects.toThrow('two factor code');
+        expect(mockedAxios.post).toHaveBeenCalledTimes(1);
+        expect(harness.mfa_token).toBe('challenge-1');
+
+        // The code the user then types is spent against that same challenge.
+        mockedAxios.post.mockResolvedValueOnce({ data: { access_token: 'a', refresh_token: 'r' } });
+        await harness.tryLogin('123456');
+        expect(mockedAxios.post).toHaveBeenLastCalledWith(
+            'https://api.nanit.com/login',
+            expect.objectContaining({ mfa_token: 'challenge-1', mfa_code: '123456' }),
+            expect.anything(),
+        );
+        expect(harness.loginBlockedUntil).toBe(0);
+        expect(harness.loginStatusText()).toBe('Signed in');
+    });
+
+    it('saving the password lifts the pause and tries at once', async () => {
+        const { harness } = createPluginHarness(creds);
+        mockedAxios.post.mockRejectedValueOnce(http(429));
+        await expect(harness.tryLogin()).rejects.toThrow();
+        harness.syncDevices = (NanitCameraPlugin.prototype as any).syncDevices;
+        mockedAxios.post.mockResolvedValueOnce({ data: { mfa_token: 'challenge-2' } });
+        await harness.clearAndTrySyncDevices();
+        expect(mockedAxios.post).toHaveBeenCalledTimes(2);
+        expect(harness.mfa_token).toBe('challenge-2');
+    });
+
+    it('pauses briefly after a network failure', async () => {
+        const { harness } = createPluginHarness(creds);
+        mockedAxios.post.mockRejectedValueOnce(new Error('socket hang up'));
+        await expect(harness.tryLogin()).rejects.toThrow();
+        const left = harness.loginBlockedUntil - Date.now();
+        expect(left).toBeGreaterThan(4 * 60 * 1000);
+        expect(left).toBeLessThanOrEqual(5 * 60 * 1000);
     });
 });
