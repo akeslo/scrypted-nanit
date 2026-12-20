@@ -1,11 +1,21 @@
-import { BinarySensor, Camera, Device, DeviceCreator, DeviceCreatorSettings, DeviceProvider, FFmpegInput, Intercom, MediaObject, MediaStreamOptions, MotionSensor, PictureOptions, ResponseMediaStreamOptions, ScryptedDeviceBase, ScryptedDeviceType, ScryptedInterface, ScryptedMimeTypes, Setting, Settings, SettingValue, VideoCamera } from '@scrypted/sdk';
+import { AudioSensor, BinarySensor, Brightness, Camera, Device, DeviceCreator, DeviceCreatorSettings, DeviceProvider, FFmpegInput, HumiditySensor, Intercom, MediaObject, MediaStreamOptions, MotionSensor, OnOff, PictureOptions, ResponseMediaStreamOptions, ScryptedDeviceBase, ScryptedDeviceType, ScryptedInterface, ScryptedMimeTypes, Setting, Settings, SettingValue, StartStop, TemperatureUnit, Thermometer, VideoCamera } from '@scrypted/sdk';
 import sdk from '@scrypted/sdk';
 import { StorageSettings } from "@scrypted/sdk/storage-settings"
 
 import axios, { AxiosRequestConfig } from 'axios'
 import WebSocket from 'ws';
 
+import { ControlMessage, ControlRequest, ControlResponse, ControlState, PlaybackState, RequestType, SensorDatum, SensorType, SettingsState, Soundtrack, NightLight, PlaybackStatus, decodeMessage, encodeMessage, isGetRequestType } from './nanit-proto';
+
 const { log, deviceManager, mediaManager } = sdk;
+
+// The cloud control relay closes an idle socket at ~96s; every client keepalives
+// with Message{type: 0} every 15-25s (verified 2026-12-20, docs/nanit-api-findings.md §3).
+const CONTROL_KEEPALIVE_MS = 20000;
+// Reconnect backoff for the control channel, matching the event socket's.
+const CONTROL_RECONNECT_MS = 30000;
+// nativeId suffix of the per-camera Light-type night light device.
+const NIGHTLIGHT_SUFFIX = '-nightlight';
 
 // Every Nanit API call goes through axios with no default timeout, which means a
 // connection that opens and then stalls never settles. tryLogin() is single-flighted,
@@ -31,12 +41,34 @@ export function retryAfterMs(header: any): number | undefined {
 }
 
 
-class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, VideoCamera, MotionSensor, BinarySensor {
+class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, VideoCamera, MotionSensor, BinarySensor, Thermometer, HumiditySensor, AudioSensor, OnOff, Brightness, StartStop {
     private motionTimeoutId: NodeJS.Timeout | null = null;
     private binaryStateTimeoutId: NodeJS.Timeout | null = null;
+    private audioTimeoutId: NodeJS.Timeout | null = null;
+
+    // Sensor and control state fed by the cloud control channel (see
+    // NanitControlChannel). Undefined until the first push or read lands.
+    temperature?: number;
+    humidity?: number;
+    audioDetected?: boolean;
+    on?: boolean;
+    brightness?: number;
+    volume?: number;
+    micMuted?: boolean;
+    running?: boolean;
+    soundtracks: Soundtrack[] = [];
+    lastTrack?: Soundtrack;
+    temperatureUnit: TemperatureUnit = TemperatureUnit.C;
 
     constructor(public plugin: NanitCameraPlugin, nativeId: string) {
         super(nativeId);
+    }
+
+    // Thermometer: the unit the host should display. The temperature itself is
+    // always Celsius (Nanit's SensorData value_milli), so storing the unit is
+    // all this needs to do.
+    async setTemperatureUnit(temperatureUnit: TemperatureUnit): Promise<void> {
+        this.temperatureUnit = temperatureUnit;
     }
 
     async takePicture(options?: PictureOptions): Promise<MediaObject> {
@@ -133,17 +165,167 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
             allowBatteryPrebuffer: false,
             video: {
                 codec: 'h264',
-            }
+            },
+            // The RTMPS stream carries the microphone as AAC mono 44.1 kHz
+            // (ffprobe-verified 2026-12-20), and ffmpegInput() makes no stream
+            // selection, so the audio track is already there. MediaStreamOptions
+            // documents omitted audio as "no audio requested", so declaring it
+            // is what keeps Scrypted's rebroadcast from dropping the room sound.
+            audio: {
+                codec: 'aac',
+            },
         }];
     }
 
 
     async startIntercom(media: MediaObject): Promise<void> {
-        // Intercom not supported by Nanit API; silently no-op rather than throwing.
+        // Two-way talk has no verified carrier yet: PUT_AUDIO_STREAMING never
+        // answered and a WebRTC sendrecv audio offer only drew a bare 200
+        // (field test 2026-12-20, docs/nanit-api-findings.md §2). What does
+        // work is the camera's own lullaby library: when the media handed over
+        // names a known soundtrack, play it through the camera speaker.
+        const url = String((media as any)?.url ?? (media as any)?.name ?? '');
+        const decoded = decodeURIComponent(url);
+        const match = this.soundtracks.find(
+            (track) => track.filename && decoded.toLowerCase().includes(track.filename.toLowerCase()),
+        );
+        if (match) {
+            this.console.log('Intercom: playing Nanit soundtrack ' + match.filename);
+            this.running = true;
+            await this.plugin.getControlChannel(this.nativeId)?.startPlayback(match);
+            return;
+        }
         this.console.log('Intercom requested but not supported by this camera');
     }
 
     async stopIntercom(): Promise<void> {
+        this.running = false;
+        await this.plugin.getControlChannel(this.nativeId)?.stopPlayback();
+    }
+
+    // ---- state fed by the cloud control channel ----
+
+    onSensorData(sensor: SensorDatum) {
+        if (sensor.sensorType === SensorType.TEMPERATURE) {
+            if (sensor.valueMilli !== undefined)
+                // value_milli is the value x 1000; keep the whole milli degree.
+                this.temperature = Math.round(sensor.valueMilli) / 1000;
+        } else if (sensor.sensorType === SensorType.HUMIDITY) {
+            if (sensor.valueMilli !== undefined)
+                this.humidity = Math.round(sensor.valueMilli / 1000);
+        } else if (sensor.sensorType === SensorType.MOTION) {
+            this.triggerMotion();
+        } else if (sensor.sensorType === SensorType.SOUND) {
+            this.triggerAudio();
+        }
+    }
+
+    // Keeps the Light-type night light companion device's mirrored fields in
+    // step with this device's night light state.
+    private syncNightLightCompanion() {
+        (this.plugin.devices.get(this.nativeId! + NIGHTLIGHT_SUFFIX) as NanitNightLightDevice | undefined)?.refreshState();
+    }
+
+    onControlState(control: ControlState) {
+        if (control.nightLight !== undefined) {
+            this.on = control.nightLight === NightLight.LIGHT_ON;
+            this.syncNightLightCompanion();
+        }
+    }
+
+    onSettingsState(settings: SettingsState) {
+        if (settings.volume !== undefined)
+            this.volume = settings.volume;
+        if (settings.nightLightBrightness !== undefined) {
+            this.brightness = settings.nightLightBrightness;
+            this.syncNightLightCompanion();
+        }
+        if (settings.micMuteOn !== undefined)
+            this.micMuted = settings.micMuteOn;
+    }
+
+    onPlaybackState(playback: PlaybackState) {
+        if (playback.status !== undefined)
+            this.running = playback.status === PlaybackStatus.STARTED;
+        if (playback.current?.filename)
+            this.lastTrack = playback.current;
+    }
+
+    // Same windowing as motion/binary: Nanit raises a sound event without ever
+    // lowering it, so reset it on a timer.
+    triggerAudio() {
+        this.audioDetected = true;
+        if (this.audioTimeoutId)
+            clearTimeout(this.audioTimeoutId);
+        const timeoutMs = this.plugin.getMotionTimeoutMs();
+        this.audioTimeoutId = setTimeout(() => {
+            this.audioDetected = false;
+            this.audioTimeoutId = null;
+        }, timeoutMs);
+    }
+
+    // ---- night light (OnOff + Brightness over PUT_CONTROL/PUT_SETTINGS) ----
+
+    async turnOn(): Promise<void> {
+        this.on = true;
+        await this.plugin.getControlChannel(this.nativeId)?.setNightLight(true);
+        this.syncNightLightCompanion();
+    }
+
+    async turnOff(): Promise<void> {
+        this.on = false;
+        await this.plugin.getControlChannel(this.nativeId)?.setNightLight(false);
+        this.syncNightLightCompanion();
+    }
+
+    async setBrightness(brightness: number): Promise<void> {
+        const clamped = Math.max(0, Math.min(100, Math.round(brightness)));
+        this.brightness = clamped;
+        await this.plugin.getControlChannel(this.nativeId)?.setNightLightBrightness(clamped);
+        this.syncNightLightCompanion();
+    }
+
+    // Speaker volume and mic mute have no Scrypted interface in SDK 0.2.87, so
+    // they ride as device methods (drivable from scripts and the host console).
+    async setVolume(volume: number): Promise<void> {
+        const clamped = Math.max(0, Math.min(100, Math.round(volume)));
+        this.volume = clamped;
+        await this.plugin.getControlChannel(this.nativeId)?.setVolume(clamped);
+    }
+
+    async setMicMute(micMuteOn: boolean): Promise<void> {
+        this.micMuted = micMuteOn;
+        await this.plugin.getControlChannel(this.nativeId)?.setMicMute(micMuteOn);
+    }
+
+    // ---- lullaby / sound machine (StartStop over PUT_PLAYBACK) ----
+
+    pickTrack(track?: Soundtrack): Soundtrack {
+        if (track?.filename)
+            return track;
+        if (this.lastTrack?.filename)
+            return this.lastTrack;
+        if (this.soundtracks.length)
+            return this.soundtracks[0];
+        return { type: 0, filename: 'White Noise.wav' };
+    }
+
+    // StartStop.start() takes no arguments; the optional track lets scripts
+    // and the intercom path name one explicitly.
+    async start(track?: Soundtrack): Promise<void> {
+        this.running = true;
+        await this.plugin.getControlChannel(this.nativeId)?.startPlayback(this.pickTrack(track));
+    }
+
+    async stop(): Promise<void> {
+        this.running = false;
+        await this.plugin.getControlChannel(this.nativeId)?.stopPlayback();
+    }
+
+    // ---- reboot (the app's Settings > Advanced > Reboot camera) ----
+
+    async reboot(): Promise<void> {
+        await this.plugin.getControlChannel(this.nativeId)?.reboot();
     }
 
     // Called when the plugin drops this device. Pending motion/binary timers hold a
@@ -157,6 +339,10 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
         if (this.binaryStateTimeoutId) {
             clearTimeout(this.binaryStateTimeoutId);
             this.binaryStateTimeoutId = null;
+        }
+        if (this.audioTimeoutId) {
+            clearTimeout(this.audioTimeoutId);
+            this.audioTimeoutId = null;
         }
     }
 
@@ -191,8 +377,288 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
     }
 }
 
+// A Light-type device per camera, so Home Assistant's scrypted integration can
+// expose the night light: its light and switch platforms are keyed by device
+// type, and OnOff/Brightness on a Camera-type device produce no entity there.
+// Every command delegates to the camera device that owns the control channel,
+// so there is a single source of truth for the night light state.
+class NanitNightLightDevice extends ScryptedDeviceBase implements OnOff, Brightness {
+    constructor(public plugin: NanitCameraPlugin, nativeId: string) {
+        super(nativeId);
+        this.refreshState();
+    }
+
+    private get babyUid(): string {
+        return this.nativeId!.slice(0, -NIGHTLIGHT_SUFFIX.length);
+    }
+
+    private get camera(): NanitCameraDevice | undefined {
+        return this.plugin.devices.get(this.babyUid) as NanitCameraDevice | undefined;
+    }
+
+    // on/brightness are inherited properties on ScryptedDeviceBase, so they are
+    // mirrored fields rather than accessors; the camera device refreshes them
+    // whenever its own night light state changes.
+    refreshState() {
+        this.on = this.camera?.on;
+        this.brightness = this.camera?.brightness;
+    }
+
+    async turnOn(): Promise<void> {
+        await this.camera?.turnOn();
+        this.refreshState();
+    }
+
+    async turnOff(): Promise<void> {
+        await this.camera?.turnOff();
+        this.refreshState();
+    }
+
+    async setBrightness(brightness: number): Promise<void> {
+        await this.camera?.setBrightness(brightness);
+        this.refreshState();
+    }
+
+    release() {
+        // No timers and no socket of its own; the camera device owns both.
+    }
+}
+
+// The second Nanit websocket (docs/nanit-api-findings.md §3): a protobuf
+// control channel on wss://api.nanit.com/focus/cameras/{camera_uid}/user_connect.
+// Sensor pushes (temperature/humidity every ~60s once sensor_data_transfer is
+// enabled), the night light / volume / lullaby commands, the soundtrack list and
+// the camera's own REQUEST pushes (which must be acked) all ride here. Verified
+// live 2026-12-20: PUT_CONTROL and PUT_SETTINGS answer 200 and echo back,
+// GET_SETTINGS/GET_PLAYBACK/GET_SOUNDTRACKS answer with state, PUT_AUDIO_STREAMING
+// stays silent and a WebRTC offer answers only a bare 200 -- hence the intercom
+// no-op. Reconnects with the same fixed backoff as the event socket, and every
+// failure path only logs: a dead control channel must never take down login,
+// streaming or snapshots.
+class NanitControlChannel {
+    private socket: WebSocket | null = null;
+    private nextRequestId = 100;
+    private keepaliveId: NodeJS.Timeout | null = null;
+    private reconnectId: NodeJS.Timeout | null = null;
+    private discarded = false;
+
+    constructor(private plugin: NanitCameraPlugin, public babyUid: string, public cameraUid: string) {
+    }
+
+    isLive(): boolean {
+        return !!this.socket && this.socket.readyState !== WebSocket.CLOSED;
+    }
+
+    connect() {
+        if (this.discarded || !this.plugin.access_token) {
+            return;
+        }
+        let ws: WebSocket;
+        try {
+            ws = new WebSocket('wss://api.nanit.com/focus/cameras/' + this.cameraUid + '/user_connect', {
+                headers: { Authorization: 'Bearer ' + this.plugin.access_token },
+            });
+        } catch (err: any) {
+            this.plugin.console.log('Nanit control socket for ' + this.babyUid + ' failed to open: ' + (err?.message || err));
+            return;
+        }
+        this.socket = ws;
+
+        ws.on('open', () => {
+            this.keepaliveId = setInterval(() => {
+                this.rawSend(encodeMessage({ type: 0 }));
+            }, CONTROL_KEEPALIVE_MS);
+            // Enable the 60s sensor pushes and seed the readable state, the
+            // same way ha-nanit's camera layer does on connect.
+            this.send({
+                id: this.nextRequestId++,
+                type: RequestType.PUT_CONTROL,
+                control: {
+                    sensorDataTransfer: {
+                        sound: true, motion: true, temperature: true,
+                        humidity: true, light: true, night: true,
+                    },
+                },
+            });
+            this.send({ id: this.nextRequestId++, type: RequestType.GET_SETTINGS, getSettings: true });
+            this.send({ id: this.nextRequestId++, type: RequestType.GET_SOUNDTRACKS });
+        });
+
+        ws.on('message', (raw) => this.handleFrame(raw));
+        ws.on('close', () => this.handleClose());
+        ws.on('error', (err: any) => {
+            this.plugin.console.log('Nanit control socket for ' + this.babyUid + ' error: ' + (err?.message || err));
+        });
+    }
+
+    private rawSend(buf: Buffer) {
+        try {
+            this.socket?.send(buf);
+        } catch (err: any) {
+            this.plugin.console.log('Nanit control send failed: ' + (err?.message || err));
+        }
+    }
+
+    send(request: ControlRequest) {
+        this.rawSend(encodeMessage({ type: 1, request }));
+    }
+
+    // ---- commands from the device ----
+
+    setNightLight(on: boolean) {
+        this.send({
+            id: this.nextRequestId++, type: RequestType.PUT_CONTROL,
+            control: { nightLight: on ? NightLight.LIGHT_ON : NightLight.LIGHT_OFF },
+        });
+    }
+
+    setNightLightBrightness(brightness: number) {
+        this.send({ id: this.nextRequestId++, type: RequestType.PUT_SETTINGS, settings: { nightLightBrightness: brightness } });
+    }
+
+    setVolume(volume: number) {
+        this.send({ id: this.nextRequestId++, type: RequestType.PUT_SETTINGS, settings: { volume } });
+    }
+
+    setMicMute(micMuteOn: boolean) {
+        this.send({ id: this.nextRequestId++, type: RequestType.PUT_SETTINGS, settings: { micMuteOn } });
+    }
+
+    startPlayback(track: Soundtrack, duration = 86400) {
+        this.send({
+            id: this.nextRequestId++, type: RequestType.PUT_PLAYBACK,
+            playback: { status: PlaybackStatus.STARTED, duration, track },
+        });
+    }
+
+    stopPlayback() {
+        this.send({ id: this.nextRequestId++, type: RequestType.PUT_PLAYBACK, playback: { status: PlaybackStatus.STOPPED } });
+    }
+
+    reboot() {
+        this.send({ id: this.nextRequestId++, type: RequestType.PUT_REBOOT, reboot: { force: true } });
+    }
+
+    requestSoundtracks() {
+        this.send({ id: this.nextRequestId++, type: RequestType.GET_SOUNDTRACKS });
+    }
+
+    // ---- inbound frames ----
+
+    private handleFrame(raw: any) {
+        let msg: ControlMessage;
+        try {
+            msg = decodeMessage(Buffer.isBuffer(raw) ? raw : Buffer.from(raw as any));
+        } catch (err: any) {
+            // A frame this codec cannot read is never worth surfacing.
+            return;
+        }
+        if (msg.type === 0) {
+            return;
+        }
+        if (msg.type === 1 && msg.request) {
+            const request = msg.request;
+            const device = this.plugin.devices.get(this.babyUid) as NanitCameraDevice | undefined;
+            if (request.type === RequestType.PUT_SENSOR_DATA) {
+                for (const sensor of request.sensorData || []) {
+                    device?.onSensorData(sensor);
+                }
+            } else if (request.type === RequestType.PUT_CONTROL && request.control) {
+                device?.onControlState(request.control);
+            } else if (request.type === RequestType.PUT_SETTINGS && request.settings) {
+                device?.onSettingsState(request.settings);
+            } else if (request.type === RequestType.PUT_PLAYBACK && request.playback) {
+                device?.onPlaybackState(request.playback);
+            }
+            // Every REQUEST the camera pushes must be acked, or it hangs up
+            // mid-burst: 404 for the GETs, 200 otherwise (every client does
+            // this; verified in the field).
+            this.rawSend(encodeMessage({
+                type: 2,
+                response: {
+                    requestId: request.id,
+                    requestType: request.type,
+                    statusCode: isGetRequestType(request.type) ? 404 : 200,
+                },
+            }));
+        } else if (msg.type === 2 && msg.response) {
+            this.handleResponse(msg.response);
+        }
+    }
+
+    private handleResponse(response: ControlResponse) {
+        const device = this.plugin.devices.get(this.babyUid) as NanitCameraDevice | undefined;
+        if (response.statusCode !== 200) {
+            this.plugin.console.log('Nanit control response ' + RequestType[response.requestType]
+                + ' -> ' + response.statusCode
+                + (response.statusMessage ? ' ' + response.statusMessage : ''));
+            return;
+        }
+        if (response.soundtracks && device) {
+            device.soundtracks = response.soundtracks;
+            this.plugin.console.log('Nanit soundtrack list: ' + response.soundtracks.map((t) => t.filename).join(', '));
+        }
+        if (response.settings) {
+            device?.onSettingsState(response.settings);
+        }
+        if (response.playback) {
+            device?.onPlaybackState(response.playback);
+        }
+        if (response.control) {
+            device?.onControlState(response.control);
+        }
+    }
+
+    private handleClose() {
+        this.clearTimers();
+        if (this.discarded) {
+            return;
+        }
+        this.plugin.controlChannels.delete(this.babyUid);
+        this.reconnectId = setTimeout(() => {
+            this.reconnectId = null;
+            if (this.plugin.access_token) {
+                this.plugin.connectControlChannel(this.babyUid);
+            }
+        }, CONTROL_RECONNECT_MS);
+    }
+
+    private clearTimers() {
+        if (this.keepaliveId) {
+            clearInterval(this.keepaliveId);
+            this.keepaliveId = null;
+        }
+        if (this.reconnectId) {
+            clearTimeout(this.reconnectId);
+            this.reconnectId = null;
+        }
+    }
+
+    // Closes the socket and stops the reconnect logic. Mirrors discardSocket():
+    // a still-CONNECTING ws emits 'error' synchronously on close, so leave a
+    // no-op error listener behind.
+    discard() {
+        this.discarded = true;
+        this.clearTimers();
+        const ws = this.socket;
+        this.socket = null;
+        if (!ws) {
+            return;
+        }
+        ws.removeAllListeners();
+        ws.on('error', () => { });
+        ws.close();
+    }
+}
+
 class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Settings, DeviceCreator {
-    devices = new Map<string, NanitCameraDevice>();
+    devices = new Map<string, NanitCameraDevice | NanitNightLightDevice>();
+    // baby_uid -> camera_uid, from the /babies payload. The control channel's
+    // websocket is keyed by camera_uid; the devices and event sockets by baby_uid.
+    cameraUids = new Map<string, string>();
+    // Control channels (docs/nanit-api-findings.md §3), keyed by baby_uid so
+    // repeated syncDevices() calls don't open a second socket per camera.
+    controlChannels = new Map<string, NanitControlChannel>();
     access_token = '';
     mfa_token = '';
     failedCount = 0;
@@ -239,6 +705,43 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
             this.discardSocket(socket);
         }
         this.eventSockets.clear();
+    }
+
+    getControlChannel(babyUid: string): NanitControlChannel | undefined {
+        return this.controlChannels.get(babyUid);
+    }
+
+    // Opens (or confirms) the protobuf control channel for one camera. Same
+    // contract as subscribeToEvents(): best-effort, never fails syncDevices().
+    connectControlChannel(babyUid: string) {
+        const existing = this.controlChannels.get(babyUid);
+        if (existing && existing.isLive()) {
+            return;
+        }
+        if (existing) {
+            // A channel whose socket died but whose reconnect timer has not
+            // fired yet: drop it so its close handler cannot delete the new
+            // channel's map entry out from under it.
+            existing.discard();
+        }
+        const cameraUid = this.cameraUids.get(babyUid);
+        if (!cameraUid) {
+            this.console.log('No camera_uid known for ' + babyUid + '; control channel waits for the next sync');
+            return;
+        }
+        if (!this.access_token) {
+            return;
+        }
+        const channel = new NanitControlChannel(this, babyUid, cameraUid);
+        this.controlChannels.set(babyUid, channel);
+        channel.connect();
+    }
+
+    private closeAllControlChannels() {
+        for (const channel of this.controlChannels.values()) {
+            channel.discard();
+        }
+        this.controlChannels.clear();
     }
 
     // Subscribes to Nanit's ActionCable event socket for one baby and forwards
@@ -291,7 +794,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                 if (!eventType) {
                     return;
                 }
-                const device = this.devices.get(babyUid);
+                const device = this.devices.get(babyUid) as NanitCameraDevice | undefined;
                 if (!device) {
                     return;
                 }
@@ -299,6 +802,11 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                     device.triggerMotion();
                 } else if (eventType === 'sound' || eventType === 'cry' || eventType === 'night_light') {
                     device.triggerBinaryState();
+                    // The AudioSensor interface is the one HA names "Sound";
+                    // cry and night_light stay on the generic binary sensor.
+                    if (eventType === 'sound') {
+                        device.triggerAudio();
+                    }
                 }
             } catch (err: any) {
                 // Malformed/unrecognized frame (e.g. ActionCable ping) -- never worth
@@ -400,12 +908,24 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
             nativeId,
             type: ScryptedDeviceType.Camera,
             // Keep this in step with syncDevices() -- a manually created camera
-            // that omits the sensor interfaces silently loses motion/binary events.
+            // that omits the sensor interfaces silently loses motion/binary
+            // events, and one that omits the control interfaces silently loses
+            // the night light, sound machine, sensors and reboot. The Light-type
+            // night light companion device is syncDevices()-only: a manual
+            // camera gets it on the next sync.
             interfaces: [
                 ScryptedInterface.VideoCamera,
                 ScryptedInterface.Camera,
                 ScryptedInterface.MotionSensor,
                 ScryptedInterface.BinarySensor,
+                ScryptedInterface.Thermometer,
+                ScryptedInterface.HumiditySensor,
+                ScryptedInterface.AudioSensor,
+                ScryptedInterface.Intercom,
+                ScryptedInterface.OnOff,
+                ScryptedInterface.Brightness,
+                ScryptedInterface.StartStop,
+                'Reboot',
             ],
             name: settings.name?.toString(),
         });
@@ -463,6 +983,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
         this.access_token = '';
         await this.settingsStorage.putSetting("access_token", '');
         this.closeAllEventSockets();
+        this.closeAllControlChannels();
         return this.syncDevices(0).catch((err) => {
             this.console.log("syncDevices failed after credential change: " + (err?.message || err));
         });
@@ -473,6 +994,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
         this.access_token = '';
         await this.settingsStorage.putSetting("access_token", '');
         this.closeAllEventSockets();
+        this.closeAllControlChannels();
         // Call performLogin() directly, not tryLogin(): clearAndLogin() is itself
         // invoked from inside an in-flight performLogin(), and routing back through
         // the single-flight guard would return that same pending promise and deadlock.
@@ -697,11 +1219,28 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
         const devices: Device[] = [];
         for (const camera of babies) {
             const nativeId = camera.uid;
+            if (camera.camera_uid) {
+                this.cameraUids.set(camera.uid, camera.camera_uid);
+            }
             const interfaces = [
                 ScryptedInterface.Camera,
                 ScryptedInterface.VideoCamera,
                 ScryptedInterface.MotionSensor,
                 ScryptedInterface.BinarySensor,
+                // Sound + controls (card t_52ce7743): sensors fed by the cloud
+                // control channel, the speaker via Intercom, night light via
+                // OnOff/Brightness, lullaby via StartStop, reboot via the
+                // "Reboot" interface string HA's scrypted integration binds to
+                // its (disabled-by-default) Restart button. Keep this in step
+                // with createDevice().
+                ScryptedInterface.Thermometer,
+                ScryptedInterface.HumiditySensor,
+                ScryptedInterface.AudioSensor,
+                ScryptedInterface.Intercom,
+                ScryptedInterface.OnOff,
+                ScryptedInterface.Brightness,
+                ScryptedInterface.StartStop,
+                'Reboot',
             ];
 
             const device: Device = {
@@ -716,6 +1255,25 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                 interfaces,
             };
             devices.push(device);
+
+            // The night light rides a Light-type device: HA's scrypted
+            // integration exposes OnOff/Brightness only on Light-type devices
+            // (its light platform is keyed by type), so a camera device's own
+            // OnOff would never become an entity there.
+            devices.push({
+                info: {
+                    model: 'Nanit Night Light',
+                    manufacturer: 'Nanit',
+                },
+                nativeId: nativeId + NIGHTLIGHT_SUFFIX,
+                name: camera.name ? camera.name + ' Night Light' : 'Night Light',
+
+                type: ScryptedDeviceType.Light,
+                interfaces: [
+                    ScryptedInterface.OnOff,
+                    ScryptedInterface.Brightness,
+                ],
+            });
         }
 
         await deviceManager.onDevicesChanged({
@@ -732,15 +1290,27 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
             } catch (err: any) {
                 this.console.log('Nanit event subscribe for ' + camera.uid + ' failed: ' + (err?.message || err));
             }
+            try {
+                this.connectControlChannel(camera.uid);
+            } catch (err: any) {
+                this.console.log('Nanit control channel for ' + camera.uid + ' failed: ' + (err?.message || err));
+            }
         }
     }
 
     async getDevice(nativeId: string) {
         this.console.log("get device with id " + nativeId)
         if (!this.devices.has(nativeId)) {
-            const camera = new NanitCameraDevice(this, nativeId);
+            const device = nativeId.endsWith(NIGHTLIGHT_SUFFIX)
+                ? new NanitNightLightDevice(this, nativeId)
+                : new NanitCameraDevice(this, nativeId);
 
-            this.devices.set(nativeId, camera);
+            this.devices.set(nativeId, device);
+            // A night light created before its camera needs the camera's state
+            // mirrored into it now, not on the next command.
+            if (!nativeId.endsWith(NIGHTLIGHT_SUFFIX)) {
+                (this.devices.get(nativeId + NIGHTLIGHT_SUFFIX) as NanitNightLightDevice | undefined)?.refreshState();
+            }
         }
         return this.devices.get(nativeId);
     }
@@ -760,6 +1330,14 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
         if (socket) {
             this.discardSocket(socket);
             this.eventSockets.delete(nativeId);
+        }
+        // Same leak for the control channel: a released camera's channel would
+        // otherwise keep reconnecting forever. Keyed by baby_uid, so releasing
+        // the Light-type night light companion leaves the camera's channel live.
+        const channel = this.controlChannels.get(nativeId);
+        if (channel) {
+            channel.discard();
+            this.controlChannels.delete(nativeId);
         }
         this.console.log("released device with id " + nativeId);
     }
