@@ -51,7 +51,10 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
     temperature?: number;
     humidity?: number;
     audioDetected?: boolean;
-    on?: boolean;
+    // The camera never sends the initial night light state (GET_CONTROL draws
+    // no response; homebridge-nanit-next defaults it to off too), so default
+    // to off and let the PUT_CONTROL echoes correct it.
+    on = false;
     brightness?: number;
     volume?: number;
     micMuted?: boolean;
