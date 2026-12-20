@@ -1,5 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import axios from 'axios';
+import {
+    NightLight,
+    PlaybackStatus,
+    RequestType,
+    SensorType,
+    decodeMessage,
+    encodeMessage,
+    isGetRequestType,
+} from './nanit-proto';
 
 // Mock axios entirely -- no real network calls, no real Nanit credentials ever touched.
 vi.mock('axios', () => ({
@@ -22,8 +31,9 @@ vi.mock('ws', () => {
         url: string;
         opts: any;
         readyState = 1;
+        closed = false;
         listeners: Record<string, Function[]> = {};
-        sentMessages: string[] = [];
+        sentMessages: any[] = [];
         constructor(url: string, opts: any) {
             this.url = url;
             this.opts = opts;
@@ -33,8 +43,16 @@ vi.mock('ws', () => {
             (this.listeners[event] ||= []).push(cb);
             return this;
         }
-        send(data: string) {
+        removeAllListeners() {
+            this.listeners = {};
+            return this;
+        }
+        send(data: any) {
             this.sentMessages.push(data);
+        }
+        close() {
+            this.closed = true;
+            this.readyState = 3;
         }
         __emit(event: string, ...args: any[]) {
             (this.listeners[event] || []).forEach((cb) => cb(...args));
@@ -128,11 +146,16 @@ function createPluginHarness(storageInitial: Record<string, any> = {}) {
         blockForLoginError: (NanitCameraPlugin.prototype as any).blockForLoginError,
         clearLoginBlock: (NanitCameraPlugin.prototype as any).clearLoginBlock,
         loginStatusText: (NanitCameraPlugin.prototype as any).loginStatusText,
-        // clearAndLogin()/clearAndTrySyncDevices() both call closeAllEventSockets(),
-        // which iterates this map -- needs to exist on the harness even though no
-        // test here opens a real socket.
+        // clearAndLogin()/clearAndTrySyncDevices() both call closeAllEventSockets()
+        // and closeAllControlChannels(), which iterate these maps -- they need
+        // to exist on the harness even though no test here opens a real socket.
         eventSockets: new Map(),
+        controlChannels: new Map(),
+        cameraUids: new Map(),
         getSettings: (NanitCameraPlugin.prototype as any).getSettings,
+        closeAllControlChannels: (NanitCameraPlugin.prototype as any).closeAllControlChannels,
+        connectControlChannel: (NanitCameraPlugin.prototype as any).connectControlChannel,
+        getControlChannel: (NanitCameraPlugin.prototype as any).getControlChannel,
         tryLogin: (NanitCameraPlugin.prototype as any).tryLogin,
         performLogin: (NanitCameraPlugin.prototype as any).performLogin,
         clearAndLogin: (NanitCameraPlugin.prototype as any).clearAndLogin,
@@ -530,6 +553,8 @@ function createProviderHarness(overrides: Record<string, any> = {}) {
     const harness: any = {
         console: { log: consoleLog },
         devices: new Map(),
+        cameraUids: new Map(),
+        controlChannels: new Map(),
         access_token: 'provider-token',
         tryLogin: vi.fn().mockResolvedValue(undefined),
         syncDevices: (NanitCameraPlugin.prototype as any).syncDevices,
@@ -537,6 +562,9 @@ function createProviderHarness(overrides: Record<string, any> = {}) {
         releaseDevice: (NanitCameraPlugin.prototype as any).releaseDevice,
         discardSocket: (NanitCameraPlugin.prototype as any).discardSocket,
         createDevice: (NanitCameraPlugin.prototype as any).createDevice,
+        connectControlChannel: (NanitCameraPlugin.prototype as any).connectControlChannel,
+        getControlChannel: (NanitCameraPlugin.prototype as any).getControlChannel,
+        closeAllControlChannels: (NanitCameraPlugin.prototype as any).closeAllControlChannels,
         ...overrides,
     };
     return { harness, consoleLog };
@@ -571,7 +599,8 @@ describe('NanitCameraPlugin.syncDevices', () => {
         );
         expect(fakeDeviceManager.onDevicesChanged).toHaveBeenCalledTimes(1);
         const [{ devices }] = (fakeDeviceManager.onDevicesChanged.mock.calls as any[])[0];
-        expect(devices).toHaveLength(2);
+        // Two cameras, each with a Light-type night light companion device.
+        expect(devices).toHaveLength(4);
         expect(devices[0]).toEqual(
             expect.objectContaining({
                 nativeId: 'baby-1',
@@ -579,7 +608,42 @@ describe('NanitCameraPlugin.syncDevices', () => {
                 interfaces: expect.arrayContaining(['Camera', 'VideoCamera', 'MotionSensor']),
             }),
         );
-        expect(devices[1]).toEqual(expect.objectContaining({ nativeId: 'baby-2', name: 'Playroom' }));
+        expect(devices[1]).toEqual(expect.objectContaining({ nativeId: 'baby-1-nightlight' }));
+        expect(devices[2]).toEqual(expect.objectContaining({ nativeId: 'baby-2', name: 'Playroom' }));
+        expect(devices[3]).toEqual(expect.objectContaining({ nativeId: 'baby-2-nightlight' }));
+    });
+
+    it('reports the control interfaces and a Light-type night light per camera', async () => {
+        const { harness } = createProviderHarness();
+        mockedAxios.get.mockResolvedValueOnce({
+            data: {
+                babies: [
+                    { uid: 'baby-1', name: 'Nursery', camera_uid: 'cam-1' },
+                ],
+            },
+        });
+
+        await harness.syncDevices(0);
+
+        const [{ devices }] = (fakeDeviceManager.onDevicesChanged.mock.calls as any[])[0];
+        expect(devices).toHaveLength(2);
+        const camera = devices[0];
+        expect(camera.interfaces).toEqual(expect.arrayContaining([
+            'Camera', 'VideoCamera', 'MotionSensor', 'BinarySensor',
+            'Thermometer', 'HumiditySensor', 'AudioSensor', 'Intercom',
+            'OnOff', 'Brightness', 'StartStop', 'Reboot',
+        ]));
+        const light = devices[1];
+        expect(light).toEqual(
+            expect.objectContaining({
+                nativeId: 'baby-1-nightlight',
+                name: 'Nursery Night Light',
+                type: 'Light',
+                interfaces: ['OnOff', 'Brightness'],
+            }),
+        );
+        // The control channel needs camera_uid from the payload.
+        expect(harness.cameraUids.get('baby-1')).toBe('cam-1');
     });
 
     it('reports an empty device list when the account has no babies', async () => {
@@ -1367,5 +1431,539 @@ describe('NanitCameraPlugin — automatic logins back off', () => {
         const left = harness.loginBlockedUntil - Date.now();
         expect(left).toBeGreaterThan(4 * 60 * 1000);
         expect(left).toBeLessThanOrEqual(5 * 60 * 1000);
+    });
+});
+
+describe('nanit-proto codec', () => {
+    it('round-trips a PUT_CONTROL request with sensor data transfer', () => {
+        const msg = {
+            type: 1,
+            request: {
+                id: 7,
+                type: RequestType.PUT_CONTROL,
+                control: {
+                    nightLight: NightLight.LIGHT_ON,
+                    sensorDataTransfer: { sound: true, motion: true, temperature: true, humidity: false, light: true, night: false },
+                },
+            },
+        };
+        const decoded = decodeMessage(encodeMessage(msg));
+        expect(decoded.type).toBe(1);
+        expect(decoded.request?.id).toBe(7);
+        expect(decoded.request?.type).toBe(RequestType.PUT_CONTROL);
+        expect(decoded.request?.control?.nightLight).toBe(NightLight.LIGHT_ON);
+        expect(decoded.request?.control?.sensorDataTransfer).toEqual({
+            sound: true, motion: true, temperature: true, humidity: false, light: true, night: false,
+        });
+    });
+
+    it('round-trips a response with soundtracks, settings and playback', () => {
+        const msg = {
+            type: 2,
+            response: {
+                requestId: 3,
+                requestType: RequestType.GET_SOUNDTRACKS,
+                statusCode: 200,
+                statusMessage: 'OK',
+                soundtracks: [{ type: 0, filename: 'White Noise.wav' }, { type: 0, filename: 'Waves.wav' }],
+            },
+        };
+        const decoded = decodeMessage(encodeMessage(msg));
+        expect(decoded.response?.requestId).toBe(3);
+        expect(decoded.response?.requestType).toBe(RequestType.GET_SOUNDTRACKS);
+        expect(decoded.response?.statusCode).toBe(200);
+        expect(decoded.response?.statusMessage).toBe('OK');
+        expect(decoded.response?.soundtracks).toEqual([
+            { type: 0, filename: 'White Noise.wav' },
+            { type: 0, filename: 'Waves.wav' },
+        ]);
+    });
+
+    it('round-trips sensor data, settings, playback and reboot payloads', () => {
+        const req = decodeMessage(encodeMessage({
+            type: 1,
+            request: {
+                id: 9,
+                type: RequestType.PUT_SETTINGS,
+                settings: { volume: 40, micMuteOn: true, nightLightBrightness: 80 },
+            },
+        })).request!;
+        expect(req.settings).toEqual({ volume: 40, micMuteOn: true, nightLightBrightness: 80 });
+
+        const resp = decodeMessage(encodeMessage({
+            type: 2,
+            response: {
+                requestId: 10,
+                requestType: RequestType.PUT_SENSOR_DATA,
+                statusCode: 200,
+                sensorData: [{ sensorType: SensorType.TEMPERATURE, value: 20, valueMilli: 19790 }],
+            },
+        })).response!;
+        expect(resp.sensorData).toEqual([{ sensorType: SensorType.TEMPERATURE, value: 20, valueMilli: 19790 }]);
+
+        const playback = decodeMessage(encodeMessage({
+            type: 1,
+            request: {
+                id: 11,
+                type: RequestType.PUT_PLAYBACK,
+                playback: { status: PlaybackStatus.STARTED, duration: 300, track: { type: 0, filename: 'Birds.wav' } },
+            },
+        })).request!;
+        expect(playback.playback).toEqual({
+            status: PlaybackStatus.STARTED,
+            duration: 300,
+            track: { type: 0, filename: 'Birds.wav' },
+        });
+
+        const reboot = decodeMessage(encodeMessage({
+            type: 1,
+            request: { id: 12, type: RequestType.PUT_REBOOT, reboot: { force: true } },
+        })).request!;
+        expect(reboot.reboot).toEqual({ force: true });
+
+        const getSettings = decodeMessage(encodeMessage({
+            type: 1,
+            request: { id: 13, type: RequestType.GET_SETTINGS, getSettings: true },
+        })).request!;
+        expect(getSettings.getSettings).toBe(true);
+    });
+
+    it('encodes a keepalive as the single byte pair the relay expects', () => {
+        const buf = encodeMessage({ type: 0 });
+        expect(Array.from(buf)).toEqual([0x08, 0x00]);
+        expect(decodeMessage(buf).type).toBe(0);
+    });
+
+    it('survives negative int32 values (ten-byte two\'s complement varints)', () => {
+        const decoded = decodeMessage(encodeMessage({
+            type: 2,
+            response: {
+                requestId: 1,
+                requestType: RequestType.PUT_SENSOR_DATA,
+                statusCode: 200,
+                sensorData: [{ sensorType: SensorType.TEMPERATURE, value: -5, valueMilli: -5000 }],
+            },
+        })).response!;
+        expect(decoded.sensorData?.[0].value).toBe(-5);
+        expect(decoded.sensorData?.[0].valueMilli).toBe(-5000);
+    });
+
+    it('returns an empty keepalive for garbage frames', () => {
+        expect(decodeMessage(Buffer.from([0xff, 0xff, 0xff]))).toEqual({ type: 0 });
+        expect(decodeMessage(Buffer.from([]))).toEqual({ type: 0 });
+    });
+
+    it('knows which request types answer 404 when acked', () => {
+        expect(isGetRequestType(RequestType.GET_SOUNDTRACKS)).toBe(true);
+        expect(isGetRequestType(RequestType.GET_SETTINGS)).toBe(true);
+        expect(isGetRequestType(RequestType.GET_PLAYBACK)).toBe(true);
+        expect(isGetRequestType(RequestType.PUT_CONTROL)).toBe(false);
+        expect(isGetRequestType(RequestType.PUT_SENSOR_DATA)).toBe(false);
+    });
+});
+
+/**
+ * A plugin-shaped harness for the control channel: real NanitCameraDevice from
+ * the provider harness (so onSensorData/onControlState are the real code), plus
+ * the maps and prototype methods connectControlChannel touches.
+ */
+function createControlHarness() {
+    const provider = createProviderHarness();
+    const harness: any = provider.harness;
+    return { harness, provider, consoleLog: provider.consoleLog };
+}
+
+describe('NanitControlChannel', () => {
+    beforeEach(() => {
+        createdSockets.length = 0;
+    });
+
+    function openChannel() {
+        const { harness } = createControlHarness();
+        harness.cameraUids.set('baby-1', 'cam-1');
+        harness.connectControlChannel('baby-1');
+        const channel = harness.getControlChannel('baby-1');
+        return { harness, channel, socket: createdSockets[0] };
+    }
+
+    it('opens the camera relay websocket with the bearer token', () => {
+        const { socket } = openChannel();
+        expect(socket.url).toBe('wss://api.nanit.com/focus/cameras/cam-1/user_connect');
+        expect(socket.opts).toEqual({ headers: { Authorization: 'Bearer provider-token' } });
+    });
+
+    it('seeds state on open: sensor transfer on, settings and soundtracks read', () => {
+        const { socket } = openChannel();
+        socket.__emit('open');
+        expect(socket.sentMessages).toHaveLength(3);
+        const transfer = decodeMessage(socket.sentMessages[0]);
+        expect(transfer.request?.type).toBe(RequestType.PUT_CONTROL);
+        expect(transfer.request?.control?.sensorDataTransfer).toEqual({
+            sound: true, motion: true, temperature: true, humidity: true, light: true, night: true,
+        });
+        expect(decodeMessage(socket.sentMessages[1]).request?.type).toBe(RequestType.GET_SETTINGS);
+        expect(decodeMessage(socket.sentMessages[1]).request?.getSettings).toBe(true);
+        expect(decodeMessage(socket.sentMessages[2]).request?.type).toBe(RequestType.GET_SOUNDTRACKS);
+    });
+
+    it('keeps the socket alive with keepalives', () => {
+        vi.useFakeTimers();
+        try {
+            const { socket } = openChannel();
+            socket.__emit('open');
+            socket.sentMessages.length = 0;
+            vi.advanceTimersByTime(20000);
+            expect(socket.sentMessages).toHaveLength(1);
+            expect(Array.from(socket.sentMessages[0])).toEqual([0x08, 0x00]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('routes sensor pushes to the device and acks them', async () => {
+        const { harness, socket } = openChannel();
+        const device: any = await harness.getDevice('baby-1');
+        socket.__emit('message', encodeMessage({
+            type: 1,
+            request: {
+                id: 1492,
+                type: RequestType.PUT_SENSOR_DATA,
+                sensorData: [
+                    { sensorType: SensorType.HUMIDITY, value: 42, valueMilli: 42171 },
+                    { sensorType: SensorType.TEMPERATURE, value: 20, valueMilli: 19790 },
+                ],
+            },
+        }));
+        expect(device.temperature).toBe(19.79);
+        expect(device.humidity).toBe(42);
+        const ack = socket.sentMessages.map((m: any) => decodeMessage(m)).find((m: any) => m.type === 2);
+        expect(ack?.response).toEqual({ requestId: 1492, requestType: RequestType.PUT_SENSOR_DATA, statusCode: 200 });
+    });
+
+    it('acks a camera GET push with 404', async () => {
+        const { harness, socket } = openChannel();
+        await harness.getDevice('baby-1');
+        socket.__emit('message', encodeMessage({ type: 1, request: { id: 77, type: RequestType.GET_SOUNDTRACKS } }));
+        const ack = socket.sentMessages.map((m: any) => decodeMessage(m)).find((m: any) => m.type === 2);
+        expect(ack?.response?.statusCode).toBe(404);
+        expect(ack?.response?.requestId).toBe(77);
+    });
+
+    it('routes control, settings and playback pushes to the device', async () => {
+        const { harness, socket } = openChannel();
+        const device: any = await harness.getDevice('baby-1');
+        socket.__emit('message', encodeMessage({ type: 1, request: { id: 1, type: RequestType.PUT_CONTROL, control: { nightLight: NightLight.LIGHT_ON } } }));
+        socket.__emit('message', encodeMessage({ type: 1, request: { id: 2, type: RequestType.PUT_SETTINGS, settings: { volume: 40, nightLightBrightness: 80, micMuteOn: true } } }));
+        socket.__emit('message', encodeMessage({ type: 1, request: { id: 3, type: RequestType.PUT_PLAYBACK, playback: { status: PlaybackStatus.STARTED, current: { filename: 'Waves.wav' } } } }));
+        expect(device.on).toBe(true);
+        expect(device.volume).toBe(40);
+        expect(device.brightness).toBe(80);
+        expect(device.micMuted).toBe(true);
+        expect(device.running).toBe(true);
+        expect(device.lastTrack).toEqual({ filename: 'Waves.wav' });
+    });
+
+    it('stores the soundtrack list from a GET_SOUNDTRACKS response', async () => {
+        const { harness, socket } = openChannel();
+        const device: any = await harness.getDevice('baby-1');
+        socket.__emit('message', encodeMessage({
+            type: 2,
+            response: {
+                requestId: 102,
+                requestType: RequestType.GET_SOUNDTRACKS,
+                statusCode: 200,
+                soundtracks: [{ type: 0, filename: 'White Noise.wav' }, { type: 0, filename: 'Waves.wav' }],
+            },
+        }));
+        expect(device.soundtracks).toEqual([{ type: 0, filename: 'White Noise.wav' }, { type: 0, filename: 'Waves.wav' }]);
+    });
+
+    it('logs a non-200 response without touching device state', async () => {
+        const { harness, socket, consoleLog } = { ...createControlHarness(), socket: undefined as any };
+        harness.cameraUids.set('baby-1', 'cam-1');
+        harness.connectControlChannel('baby-1');
+        const device: any = await harness.getDevice('baby-1');
+        const ws = createdSockets[0];
+        ws.__emit('open');
+        ws.__emit('message', encodeMessage({
+            type: 2,
+            response: { requestId: 3, requestType: RequestType.GET_SETTINGS, statusCode: 400, statusMessage: 'Bad Request' },
+        }));
+        expect(device.volume).toBeUndefined();
+        expect(consoleLog).toHaveBeenCalledWith(expect.stringContaining('400'));
+        expect(ws).toBe(socket || createdSockets[0]);
+    });
+
+    it('reconnects on close after the fixed backoff', () => {
+        vi.useFakeTimers();
+        try {
+            const { harness, socket } = openChannel();
+            socket.__emit('open');
+            socket.__emit('close');
+            expect(harness.getControlChannel('baby-1')).toBeUndefined();
+            vi.advanceTimersByTime(30000);
+            expect(createdSockets).toHaveLength(2);
+            expect(harness.getControlChannel('baby-1')).toBeDefined();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('does not reconnect once discarded', () => {
+        vi.useFakeTimers();
+        try {
+            const { harness, channel, socket } = openChannel();
+            socket.__emit('open');
+            channel.discard();
+            expect(socket.closed).toBe(true);
+            expect(channel.isLive()).toBe(false);
+            socket.__emit('close');
+            vi.advanceTimersByTime(60000);
+            expect(createdSockets).toHaveLength(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('sends the control commands the device methods use', async () => {
+        const { harness, channel } = openChannel();
+        await harness.getDevice('baby-1');
+        channel.setNightLight(true);
+        channel.setNightLightBrightness(80);
+        channel.setVolume(40);
+        channel.setMicMute(true);
+        channel.startPlayback({ type: 0, filename: 'Birds.wav' }, 300);
+        channel.stopPlayback();
+        channel.reboot();
+        channel.requestSoundtracks();
+        const socket = createdSockets[0];
+        const sent = socket.sentMessages.map((m: any) => decodeMessage(m).request);
+        expect(sent[0].control.nightLight).toBe(NightLight.LIGHT_ON);
+        expect(sent[1].settings.nightLightBrightness).toBe(80);
+        expect(sent[2].settings.volume).toBe(40);
+        expect(sent[3].settings.micMuteOn).toBe(true);
+        expect(sent[4].playback).toEqual({ status: PlaybackStatus.STARTED, duration: 300, track: { type: 0, filename: 'Birds.wav' } });
+        expect(sent[5].playback.status).toBe(PlaybackStatus.STOPPED);
+        expect(sent[6].reboot).toEqual({ force: true });
+        expect(sent[7].type).toBe(RequestType.GET_SOUNDTRACKS);
+    });
+
+    it('never opens a second channel for a live one', () => {
+        const { harness } = createControlHarness();
+        harness.cameraUids.set('baby-1', 'cam-1');
+        harness.connectControlChannel('baby-1');
+        createdSockets[0].__emit('open');
+        harness.connectControlChannel('baby-1');
+        expect(createdSockets).toHaveLength(1);
+    });
+
+    it('waits for camera_uid instead of opening a channel', () => {
+        const { harness, consoleLog } = createControlHarness();
+        harness.connectControlChannel('baby-1');
+        expect(createdSockets).toHaveLength(0);
+        expect(consoleLog).toHaveBeenCalledWith(expect.stringContaining('No camera_uid'));
+    });
+});
+
+describe('NanitCameraDevice sound and controls', () => {
+    beforeEach(() => {
+        createdSockets.length = 0;
+    });
+
+    async function makeDevice(withChannel = true) {
+        const { harness } = createControlHarness();
+        const device: any = await harness.getDevice('baby-1');
+        const channel = {
+            setNightLight: vi.fn(),
+            setNightLightBrightness: vi.fn(),
+            setVolume: vi.fn(),
+            setMicMute: vi.fn(),
+            startPlayback: vi.fn(),
+            stopPlayback: vi.fn(),
+            reboot: vi.fn(),
+            requestSoundtracks: vi.fn(),
+        };
+        if (withChannel) {
+            harness.controlChannels.set('baby-1', channel as any);
+        }
+        // The provider harness has no settingsStorage, so the real
+        // getMotionTimeoutMs() would throw; stub it like the timer tests do.
+        device.plugin.getMotionTimeoutMs = vi.fn(() => 1000);
+        return { device, channel, harness };
+    }
+
+    it('turnOn/turnOff drive the night light and mirror to the companion device', async () => {
+        const { device, channel, harness } = await makeDevice();
+        const light: any = await harness.getDevice('baby-1-nightlight');
+
+        await device.turnOn();
+        expect(device.on).toBe(true);
+        expect(channel.setNightLight).toHaveBeenCalledWith(true);
+        expect(light.on).toBe(true);
+
+        await device.turnOff();
+        expect(device.on).toBe(false);
+        expect(channel.setNightLight).toHaveBeenCalledWith(false);
+        expect(light.on).toBe(false);
+    });
+
+    it('the Light companion delegates to the camera device', async () => {
+        const { device, channel, harness } = await makeDevice();
+        const light: any = await harness.getDevice('baby-1-nightlight');
+
+        await light.turnOn();
+        expect(device.on).toBe(true);
+        expect(channel.setNightLight).toHaveBeenCalledWith(true);
+
+        await light.setBrightness(60);
+        expect(device.brightness).toBe(60);
+        expect(channel.setNightLightBrightness).toHaveBeenCalledWith(60);
+        expect(light.brightness).toBe(60);
+    });
+
+    it('clamps night light brightness to 0-100', async () => {
+        const { device, channel } = await makeDevice();
+        await device.setBrightness(150);
+        expect(device.brightness).toBe(100);
+        expect(channel.setNightLightBrightness).toHaveBeenCalledWith(100);
+        await device.setBrightness(-5);
+        expect(device.brightness).toBe(0);
+        expect(channel.setNightLightBrightness).toHaveBeenCalledWith(0);
+    });
+
+    it('night light state from the camera echoes into the companion', async () => {
+        const { device, harness } = await makeDevice();
+        const light: any = await harness.getDevice('baby-1-nightlight');
+        device.onControlState({ nightLight: NightLight.LIGHT_ON });
+        expect(light.on).toBe(true);
+        device.onSettingsState({ nightLightBrightness: 30 });
+        expect(light.brightness).toBe(30);
+    });
+
+    it('clamps speaker volume and reports mic mute', async () => {
+        const { device, channel } = await makeDevice();
+        await device.setVolume(150);
+        expect(device.volume).toBe(100);
+        expect(channel.setVolume).toHaveBeenCalledWith(100);
+        await device.setMicMute(true);
+        expect(device.micMuted).toBe(true);
+        expect(channel.setMicMute).toHaveBeenCalledWith(true);
+    });
+
+    it('start/stop drive the sound machine with a track pick order', async () => {
+        const { device, channel } = await makeDevice();
+        await device.start();
+        expect(device.running).toBe(true);
+        expect(channel.startPlayback).toHaveBeenCalledWith({ type: 0, filename: 'White Noise.wav' });
+
+        device.soundtracks = [{ type: 0, filename: 'Waves.wav' }];
+        await device.stop();
+        expect(device.running).toBe(false);
+        expect(channel.stopPlayback).toHaveBeenCalledTimes(1);
+        await device.start();
+        expect(channel.startPlayback).toHaveBeenLastCalledWith({ type: 0, filename: 'Waves.wav' });
+
+        device.lastTrack = { type: 0, filename: 'Birds.wav' };
+        await device.start();
+        expect(channel.startPlayback).toHaveBeenLastCalledWith({ type: 0, filename: 'Birds.wav' });
+        await device.start({ type: 0, filename: 'Wind.wav' });
+        expect(channel.startPlayback).toHaveBeenLastCalledWith({ type: 0, filename: 'Wind.wav' });
+    });
+
+    it('reboot sends PUT_REBOOT through the channel', async () => {
+        const { device, channel } = await makeDevice();
+        await device.reboot();
+        expect(channel.reboot).toHaveBeenCalledTimes(1);
+    });
+
+    it('startIntercom plays a known soundtrack, otherwise no-ops', async () => {
+        const { device, channel } = await makeDevice();
+        device.soundtracks = [{ type: 0, filename: 'White Noise.wav' }];
+
+        await device.startIntercom({ url: 'http://ha/api/media/White%20Noise.wav', mimeType: 'audio/wav' } as any);
+        expect(device.running).toBe(true);
+        expect(channel.startPlayback).toHaveBeenCalledWith({ type: 0, filename: 'White Noise.wav' });
+
+        await device.startIntercom({ url: 'http://ha/api/media/some-tts.mp3', mimeType: 'audio/mpeg' } as any);
+        expect(channel.startPlayback).toHaveBeenCalledTimes(1);
+
+        await device.stopIntercom();
+        expect(device.running).toBe(false);
+        expect(channel.stopPlayback).toHaveBeenCalledTimes(1);
+    });
+
+    it('sensor pushes map to temperature, humidity, motion and sound', async () => {
+        vi.useFakeTimers();
+        try {
+            const { device } = await makeDevice(false);
+            device.onSensorData({ sensorType: SensorType.TEMPERATURE, valueMilli: 19790 });
+            device.onSensorData({ sensorType: SensorType.HUMIDITY, valueMilli: 42171 });
+            expect(device.temperature).toBe(19.79);
+            expect(device.humidity).toBe(42);
+
+            device.onSensorData({ sensorType: SensorType.MOTION, value: 1 });
+            expect(device.motionDetected).toBe(true);
+
+            device.onSensorData({ sensorType: SensorType.SOUND, value: 1 });
+            expect(device.audioDetected).toBe(true);
+            vi.advanceTimersByTime(1000);
+            expect(device.audioDetected).toBe(false);
+            expect(device.audioTimeoutId).toBeNull();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('release clears the audio timer too', async () => {
+        vi.useFakeTimers();
+        try {
+            const { device } = await makeDevice(false);
+            device.triggerAudio();
+            expect(device.audioTimeoutId).not.toBeNull();
+            device.release();
+            expect(device.audioTimeoutId).toBeNull();
+            vi.advanceTimersByTime(5000);
+            expect(device.audioDetected).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('a sound event feeds both the binary sensor and the audio sensor', async () => {
+        const { harness } = createControlHarness();
+        const device: any = await harness.getDevice('baby-1');
+        device.triggerMotion = vi.fn();
+        device.triggerBinaryState = vi.fn();
+        device.triggerAudio = vi.fn();
+        device.plugin.getMotionTimeoutMs = vi.fn(() => 1000);
+        harness.cameraUids.set('baby-1', 'cam-1');
+
+        // Drive the ActionCable socket directly instead of a live cable server.
+        harness.access_token = 'live-token';
+        harness.subscribeToEvents = (NanitCameraPlugin.prototype as any).subscribeToEvents;
+        harness.eventSockets = harness.eventSockets || new Map();
+        harness.subscribeToEvents('baby-1');
+        const socket = createdSockets[0];
+        socket.__emit('open');
+        socket.__emit('message', JSON.stringify({ message: { event: { type: 'sound' } } }));
+        expect(device.triggerBinaryState).toHaveBeenCalledTimes(1);
+        expect(device.triggerAudio).toHaveBeenCalledTimes(1);
+
+        socket.__emit('message', JSON.stringify({ message: { event: { type: 'cry' } } }));
+        expect(device.triggerBinaryState).toHaveBeenCalledTimes(2);
+        expect(device.triggerAudio).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('NanitCameraDevice.getVideoStreamOptions', () => {
+    it('declares the AAC audio track so the rebroadcast keeps the microphone', async () => {
+        const { harness } = createControlHarness();
+        const device: any = await harness.getDevice('baby-1');
+        const options = await device.getVideoStreamOptions();
+        expect(options).toHaveLength(1);
+        expect(options[0].id).toBe('baby-1-stream');
+        expect(options[0].video).toEqual({ codec: 'h264' });
+        expect(options[0].audio).toEqual({ codec: 'aac' });
+        expect(options[0].allowBatteryPrebuffer).toBe(false);
     });
 });
