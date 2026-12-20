@@ -99,6 +99,7 @@ export interface ControlRequest {
     playback?: PlaybackState;
     sensorData?: SensorDatum[];
     getSettings?: boolean;
+    getControl?: boolean;
     reboot?: { force?: boolean };
 }
 
@@ -355,6 +356,7 @@ function decodeRequest(buf: Buffer): ControlRequest {
         if (f.field === 5) r.settings = decodeSettings(f.value as Buffer);
         if (f.field === 16) r.playback = decodePlayback(f.value as Buffer);
         if (f.field === 6) r.getSettings = decodeFields(f.value as Buffer).some((g) => g.field === 1 && g.value === 1);
+        if (f.field === 19) r.getControl = decodeFields(f.value as Buffer).some((g) => g.field === 1 && g.value === 1);
         if (f.field === 35) r.reboot = decodeFields(f.value as Buffer).some((g) => g.field === 1 && g.value === 1) ? { force: true } : {};
     }
     return r;
@@ -387,6 +389,7 @@ export function encodeMessage(msg: ControlMessage): Buffer {
         r.int(1, msg.request.id)
             .int(2, msg.request.type);
         if (msg.request.getSettings) r.bytes(6, new Writer().bool(1, true).parts());
+        if (msg.request.getControl) r.bytes(19, new Writer().bool(1, true).parts());
         if (msg.request.control) r.bytes(15, encodeControl(msg.request.control));
         if (msg.request.settings) r.bytes(5, encodeSettings(msg.request.settings));
         if (msg.request.playback) r.bytes(16, encodePlayback(msg.request.playback));

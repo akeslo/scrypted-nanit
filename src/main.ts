@@ -481,6 +481,9 @@ class NanitControlChannel {
                 },
             });
             this.send({ id: this.nextRequestId++, type: RequestType.GET_SETTINGS, getSettings: true });
+            // Without getControl {all} the camera answers nothing, and the
+            // night light entity stays unknown until someone toggles it.
+            this.send({ id: this.nextRequestId++, type: RequestType.GET_CONTROL, getControl: true });
             this.send({ id: this.nextRequestId++, type: RequestType.GET_SOUNDTRACKS });
         });
 

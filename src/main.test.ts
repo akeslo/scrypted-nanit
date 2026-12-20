@@ -1526,6 +1526,12 @@ describe('nanit-proto codec', () => {
             request: { id: 13, type: RequestType.GET_SETTINGS, getSettings: true },
         })).request!;
         expect(getSettings.getSettings).toBe(true);
+
+        const getControl = decodeMessage(encodeMessage({
+            type: 1,
+            request: { id: 14, type: RequestType.GET_CONTROL, getControl: true },
+        })).request!;
+        expect(getControl.getControl).toBe(true);
     });
 
     it('encodes a keepalive as the single byte pair the relay expects', () => {
@@ -1592,10 +1598,10 @@ describe('NanitControlChannel', () => {
         expect(socket.opts).toEqual({ headers: { Authorization: 'Bearer provider-token' } });
     });
 
-    it('seeds state on open: sensor transfer on, settings and soundtracks read', () => {
+    it('seeds state on open: sensor transfer on, settings, control and soundtracks read', () => {
         const { socket } = openChannel();
         socket.__emit('open');
-        expect(socket.sentMessages).toHaveLength(3);
+        expect(socket.sentMessages).toHaveLength(4);
         const transfer = decodeMessage(socket.sentMessages[0]);
         expect(transfer.request?.type).toBe(RequestType.PUT_CONTROL);
         expect(transfer.request?.control?.sensorDataTransfer).toEqual({
@@ -1603,7 +1609,9 @@ describe('NanitControlChannel', () => {
         });
         expect(decodeMessage(socket.sentMessages[1]).request?.type).toBe(RequestType.GET_SETTINGS);
         expect(decodeMessage(socket.sentMessages[1]).request?.getSettings).toBe(true);
-        expect(decodeMessage(socket.sentMessages[2]).request?.type).toBe(RequestType.GET_SOUNDTRACKS);
+        expect(decodeMessage(socket.sentMessages[2]).request?.type).toBe(RequestType.GET_CONTROL);
+        expect(decodeMessage(socket.sentMessages[2]).request?.getControl).toBe(true);
+        expect(decodeMessage(socket.sentMessages[3]).request?.type).toBe(RequestType.GET_SOUNDTRACKS);
     });
 
     it('keeps the socket alive with keepalives', () => {
