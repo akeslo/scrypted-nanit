@@ -47,6 +47,63 @@ and leaves the sensor at `false`, so a silently-stuck sensor is still possible i
 socket never connects.
  
 
+## Sound and controls
+
+The Nanit cameras do more than video; `docs/nanit-api-findings.md` maps what the
+cloud API carries, and this plugin now uses it. Everything below was field-tested
+against the live cameras on 2026-12-20 from the Scrypted container.
+
+**Hearing the room (sound down).** The RTMPS stream already carries the
+microphone as AAC mono 44.1 kHz; `ffmpegInput()` never selected streams away, so
+the only missing piece was Scrypted itself: `getVideoStreamOptions()` now declares
+`audio: {codec: 'aac'}`, because omitted audio means "no audio requested" and the
+rebroadcast was dropping the track.
+
+**The control channel.** A second websocket,
+`wss://api.nanit.com/focus/cameras/{camera_uid}/user_connect`, speaks binary
+protobuf (a small hand-rolled codec lives in `src/nanit-proto.ts`; no code
+generator in the bundle). On connect the plugin enables Nanit's 60 s sensor
+pushes, reads the settings and the lullaby track list, keeps the socket alive
+with keepalives, and acks every request the camera pushes (without acks the
+camera hangs up mid-burst). It reconnects on a fixed backoff like the event
+socket, and every failure path only logs: a dead control channel never takes
+down login, streaming or snapshots.
+
+**What the cameras expose now** (per camera, on top of video/motion/binary):
+
+- `Thermometer` and `HumiditySensor` interfaces fed by the control channel's
+  sensor pushes (temperature in Celsius, humidity in percent).
+- `AudioSensor`: the room's sound, from the ActionCable `sound` event and the
+  camera's SOUND sensor pushes, auto-reset on the Motion Sensor Timeout setting.
+- `OnOff` + `Brightness`: the night light (`PUT_CONTROL` / `PUT_SETTINGS`),
+  optimistically updated and corrected by the camera's echoes.
+- `StartStop`: the lullaby / sound machine (`PUT_PLAYBACK`), track order being
+  an explicit track, then the last played one, then the first downloaded
+  soundtrack, then White Noise.
+- `Intercom`: HA's scrypted integration turns an Intercom device into a speaker
+  media_player. Two-way talk itself has no verified carrier (PUT_AUDIO_STREAMING
+  never answered; a WebRTC sendrecv audio offer answered only a bare 200), so
+  `startIntercom` plays a Nanit soundtrack when the media names one and
+  no-ops otherwise.
+- The `Reboot` interface: HA shows it as a disabled-by-default Restart button
+  (`PUT_REBOOT`).
+- A Light-type companion device per camera (`<name> Night Light`) carrying the
+  night light's OnOff/Brightness: HA's scrypted integration keys its light and
+  switch platforms by device type, so the camera device's own OnOff/Brightness
+  produce no entity there.
+
+**Cut, with reasons.** Smart recording start/stop: no endpoint found, and
+`rolling_video_history` is 0 on this account (subscription-gated). Sleep-state
+and Wi-Fi sensors: no Scrypted interface maps them, and the activity timeline
+was empty on this account. WebRTC uplink and PUT_AUDIO_STREAMING: the intercom
+carriers, both unanswered in the field test, hence the honest no-op.
+
+**Home Assistant note.** The companion night light device only produces entities
+when the scrypted integration's `device_types` option includes `Light`
+(defaults to Camera and Doorbell). Add it under Devices > Scrypted > configuration
+options; the cameras' sensors, sound binary sensor, speaker media_player and
+restart button appear without any HA change.
+
 ## Importing into Home Assistant
 ### Method 1
 - Under the camera, make sure the rebroadcast plugin is enabled. 
