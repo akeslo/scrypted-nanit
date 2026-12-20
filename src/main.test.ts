@@ -1800,6 +1800,13 @@ describe('NanitCameraDevice sound and controls', () => {
         return { device, channel, harness };
     }
 
+    it('defaults the night light to off so the HA light entity is never unknown', async () => {
+        const { device, harness } = await makeDevice();
+        const light: any = await harness.getDevice('baby-1-nightlight');
+        expect(device.on).toBe(false);
+        expect(light.on).toBe(false);
+    });
+
     it('turnOn/turnOff drive the night light and mirror to the companion device', async () => {
         const { device, channel, harness } = await makeDevice();
         const light: any = await harness.getDevice('baby-1-nightlight');
