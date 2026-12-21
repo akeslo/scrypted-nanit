@@ -1810,9 +1810,9 @@ describe('NanitControlChannel', () => {
         it('sends STARTED on the wire (0 is not dropped) in the recorded format', async () => {
             const { channel, socket } = await openCamera([PlaybackStatus.STARTED]);
             await channel.startPlayback({ type: 0, filename: 'Birds.wav' }, 300);
-            // Message{type 1, request{id 100, type 20, playback(16){status 0, duration 300, track{0, name}}}}
+            // Message{type 1, request{id 101, type 20, playback(16){status 0, duration 300, track{0, name}}}}
             expect(socket.sentMessages[0].toString('hex')).toBe(
-                '0801121b' + '0864' + '1014' + '820114' + '0800' + '10ac02' + '1a0d' + '0800' + '1209' + Buffer.from('Birds.wav').toString('hex'));
+                '0801121b' + '0865' + '1014' + '820114' + '0800' + '10ac02' + '1a0d' + '0800' + '1209' + Buffer.from('Birds.wav').toString('hex'));
         });
 
         it('is running only once the camera reports STARTED', async () => {
