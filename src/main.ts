@@ -212,7 +212,10 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
     // properties (field probe 2026-12-20: the property reads None on the HA
     // side while startIntercom matches against the same list on this side).
     async getSoundtracks(): Promise<MediaObject[]> {
-        return this.soundtracks.map((track) => ({ name: track.filename }));
+        return this.soundtracks.map((track) => ({
+            name: track.filename,
+            mimeType: "audio/wav",
+        }));
     }
 
     // ---- state fed by the cloud control channel ----

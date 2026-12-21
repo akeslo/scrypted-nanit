@@ -1699,8 +1699,8 @@ describe('NanitControlChannel', () => {
             },
         }));
         expect(await device.getSoundtracks()).toEqual([
-            { name: 'White Noise.wav' },
-            { name: 'Waves.wav' },
+            { name: 'White Noise.wav', mimeType: 'audio/wav' },
+            { name: 'Waves.wav', mimeType: 'audio/wav' },
         ]);
     });
 
