@@ -270,19 +270,9 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
             this.running = playback.status === PlaybackStatus.STARTED;
         if (playback.current?.filename)
             this.lastTrack = playback.current;
-        // Mirror the current track into the synced `info` metadata for HA,
-        // which does not carry `lastTrack` (not a descriptor property; see
-        // the soundtrack mirror in handleResponse).
-        const nowPlaying = playback.current?.filename ?? null;
-        if (this.info?.metadata?.nowPlaying === nowPlaying)
-            return; // the poll repeats itself; do not push an unchanged `info`
-        this.info = {
-            ...(this.info || {}),
-            metadata: {
-                ...(this.info?.metadata || {}),
-                nowPlaying,
-            },
-        };
+        // `lastTrack` is not a descriptor property, so HA gets the current
+        // track in the info metadata.
+        this.plugin.publishMetadata(this.nativeId!, { nowPlaying: playback.current?.filename ?? null });
     }
 
     // Same windowing as motion/binary: Nanit raises a sound event without ever
@@ -649,14 +639,13 @@ class NanitControlChannel {
     }
 
     // The list read on connect is lost when it lands before Scrypted has created
-    // the device (a plugin reload), and re-declaring the devices replaces `info`,
-    // which carries it to HA. Without the list HA can neither offer, play nor
-    // stop a sound, so read it again whenever it is missing.
+    // the device (a plugin reload). Without it no sound can be offered or
+    // played, so read it again whenever it is missing.
     ensureSoundtracks() {
         if (this.socket?.readyState !== WebSocket.OPEN)
             return; // connect() asks as soon as it opens
         const device = this.plugin.devices.get(this.babyUid) as NanitCameraDevice | undefined;
-        if (device && !(device.soundtracks.length && device.info?.metadata?.soundtracks?.length))
+        if (device && !device.soundtracks.length)
             this.requestSoundtracks();
     }
 
@@ -724,15 +713,10 @@ class NanitControlChannel {
         if (response.soundtracks && device) {
             device.soundtracks = response.soundtracks;
             // HA's device proxy only carries the descriptor properties, and
-            // neither `soundtracks` nor `lastTrack` is one, so mirror the
-            // list into the synced `info` metadata (field probe 2026-12-20).
-            device.info = {
-                ...(device.info || {}),
-                metadata: {
-                    ...(device.info?.metadata || {}),
-                    soundtracks: response.soundtracks.map((t) => t.filename),
-                },
-            };
+            // `soundtracks` is not one, so it gets the list in the info metadata.
+            this.plugin.publishMetadata(this.babyUid, {
+                soundtracks: response.soundtracks.map((t) => t.filename),
+            });
             this.plugin.console.log('Nanit soundtrack list: ' + response.soundtracks.map((t) => t.filename).join(', '));
         }
         if (response.settings) {
@@ -802,6 +786,10 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
     // Control channels (docs/nanit-api-findings.md §3), keyed by baby_uid so
     // repeated syncDevices() calls don't open a second socket per camera.
     controlChannels = new Map<string, NanitControlChannel>();
+    // The camera descriptors last declared to Scrypted, and the info metadata
+    // (sound list, current track) that goes with them. See publishMetadata().
+    declaredCameras = new Map<string, Device>();
+    cameraMetadata = new Map<string, Record<string, any>>();
     access_token = '';
     mfa_token = '';
     failedCount = 0;
@@ -848,6 +836,25 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
             this.discardSocket(socket);
         }
         this.eventSockets.clear();
+    }
+
+    // Merges into a camera's info metadata and tells connected clients. Setting
+    // `device.info` only stores it: the Scrypted server sends no event for
+    // ScryptedDevice properties, so a connected HA would never see the change.
+    // Declaring the camera again does send its whole descriptor.
+    publishMetadata(nativeId: string, patch: Record<string, any>) {
+        const current = this.cameraMetadata.get(nativeId);
+        const metadata = { ...current, ...patch };
+        if (JSON.stringify(metadata) === JSON.stringify(current))
+            return;
+        this.cameraMetadata.set(nativeId, metadata);
+        const declared = this.declaredCameras.get(nativeId);
+        if (!declared)
+            return; // syncDevices() declares it with this metadata
+        declared.info = { ...declared.info, metadata };
+        deviceManager.onDeviceDiscovered(declared).catch((err: any) => {
+            this.console.log('Nanit metadata update for ' + nativeId + ' failed: ' + (err?.message || err));
+        });
     }
 
     getControlChannel(babyUid: string): NanitControlChannel | undefined {
@@ -1390,6 +1397,7 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                 info: {
                     model: 'Nanit Cam',
                     manufacturer: 'Nanit',
+                    metadata: this.cameraMetadata.get(nativeId),
                 },
                 nativeId,
                 name: camera.name,
@@ -1419,6 +1427,9 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
             });
         }
 
+        this.declaredCameras = new Map(devices
+            .filter((device) => device.type === ScryptedDeviceType.Camera)
+            .map((device) => [device.nativeId!, device]));
         await deviceManager.onDevicesChanged({
             devices,
         });
