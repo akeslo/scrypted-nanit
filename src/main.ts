@@ -264,6 +264,16 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
             this.running = playback.status === PlaybackStatus.STARTED;
         if (playback.current?.filename)
             this.lastTrack = playback.current;
+        // Mirror the current track into the synced `info` metadata for HA,
+        // which does not carry `lastTrack` (not a descriptor property; see
+        // the soundtrack mirror in handleResponse).
+        this.info = {
+            ...(this.info || {}),
+            metadata: {
+                ...(this.info?.metadata || {}),
+                nowPlaying: playback.current?.filename ?? null,
+            },
+        };
     }
 
     // Same windowing as motion/binary: Nanit raises a sound event without ever
@@ -614,6 +624,16 @@ class NanitControlChannel {
         }
         if (response.soundtracks && device) {
             device.soundtracks = response.soundtracks;
+            // HA's device proxy only carries the descriptor properties, and
+            // neither `soundtracks` nor `lastTrack` is one, so mirror the
+            // list into the synced `info` metadata (field probe 2026-12-20).
+            device.info = {
+                ...(device.info || {}),
+                metadata: {
+                    ...(device.info?.metadata || {}),
+                    soundtracks: response.soundtracks.map((t) => t.filename),
+                },
+            };
             this.plugin.console.log('Nanit soundtrack list: ' + response.soundtracks.map((t) => t.filename).join(', '));
         }
         if (response.settings) {

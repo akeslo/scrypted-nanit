@@ -1669,6 +1669,7 @@ describe('NanitControlChannel', () => {
         expect(device.micMuted).toBe(true);
         expect(device.running).toBe(true);
         expect(device.lastTrack).toEqual({ filename: 'Waves.wav' });
+        expect(device.info.metadata.nowPlaying).toBe('Waves.wav');
     });
 
     it('stores the soundtrack list from a GET_SOUNDTRACKS response', async () => {
@@ -1684,6 +1685,7 @@ describe('NanitControlChannel', () => {
             },
         }));
         expect(device.soundtracks).toEqual([{ type: 0, filename: 'White Noise.wav' }, { type: 0, filename: 'Waves.wav' }]);
+        expect(device.info.metadata.soundtracks).toEqual(['White Noise.wav', 'Waves.wav']);
     });
 
     it('lists its soundtracks for the intercom library', async () => {
