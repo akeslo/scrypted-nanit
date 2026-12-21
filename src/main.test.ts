@@ -548,6 +548,12 @@ describe('NanitCameraPlugin.tryLogin', () => {
  * constructor. tryLogin is stubbed here -- it has its own dedicated coverage
  * above -- so these tests isolate device discovery/sync behavior.
  */
+const declaredCamera = () => ({
+    nativeId: 'baby-1', name: 'Nursery', type: 'Camera', interfaces: ['Camera', 'Intercom'],
+    info: { model: 'Nanit Cam', manufacturer: 'Nanit' },
+}) as any;
+const lastDeclared = () => (fakeDeviceManager.onDeviceDiscovered.mock.calls as any[]).at(-1)?.[0];
+
 function createProviderHarness(overrides: Record<string, any> = {}) {
     const consoleLog = vi.fn();
     const harness: any = {
@@ -555,6 +561,9 @@ function createProviderHarness(overrides: Record<string, any> = {}) {
         devices: new Map(),
         cameraUids: new Map(),
         controlChannels: new Map(),
+        declaredCameras: new Map([['baby-1', declaredCamera()]]),
+        cameraMetadata: new Map(),
+        publishMetadata: (NanitCameraPlugin.prototype as any).publishMetadata,
         access_token: 'provider-token',
         tryLogin: vi.fn().mockResolvedValue(undefined),
         syncDevices: (NanitCameraPlugin.prototype as any).syncDevices,
@@ -1670,7 +1679,7 @@ describe('NanitControlChannel', () => {
         expect(device.micMuted).toBe(true);
         expect(device.running).toBe(true);
         expect(device.lastTrack).toEqual({ filename: 'Waves.wav' });
-        expect(device.info.metadata.nowPlaying).toBe('Waves.wav');
+        expect(lastDeclared().info.metadata.nowPlaying).toBe('Waves.wav');
     });
 
     it('stores the soundtrack list from a GET_SOUNDTRACKS response', async () => {
@@ -1686,7 +1695,7 @@ describe('NanitControlChannel', () => {
             },
         }));
         expect(device.soundtracks).toEqual([{ type: 0, filename: 'White Noise.wav' }, { type: 0, filename: 'Waves.wav' }]);
-        expect(device.info.metadata.soundtracks).toEqual(['White Noise.wav', 'Waves.wav']);
+        expect(lastDeclared().info.metadata.soundtracks).toEqual(['White Noise.wav', 'Waves.wav']);
     });
 
     it('lists its soundtracks for the intercom library', async () => {
@@ -1889,28 +1898,34 @@ describe('NanitControlChannel', () => {
             expect(device.soundtracks).toEqual([]);
             expect(requests(socket)).toBe(1);
             answer(socket);
-            expect(device.info.metadata.soundtracks).toEqual(names);
+            expect(device.soundtracks.map((t: any) => t.filename)).toEqual(names);
         });
 
-        it('restores the list after re-declaring the devices replaced info, then stops asking', async () => {
-            vi.useFakeTimers();
-            try {
-                const { harness, socket } = openChannel();
-                socket.__emit('open');
-                const device: any = await harness.getDevice('baby-1');
-                answer(socket);
-                device.info = { model: 'Nanit Cam', manufacturer: 'Nanit' };
-                socket.sentMessages.length = 0;
-                await vi.advanceTimersByTimeAsync(30000);
-                expect(requests(socket)).toBe(1);
-                answer(socket);
-                expect(device.info).toEqual({ model: 'Nanit Cam', manufacturer: 'Nanit', metadata: { soundtracks: names } });
-                socket.sentMessages.length = 0;
-                await vi.advanceTimersByTimeAsync(60000);
-                expect(requests(socket)).toBe(0);
-            } finally {
-                vi.useRealTimers();
-            }
+        // The Scrypted server sends no event when a plugin sets `info`, only when
+        // a device is declared (server/src/state.ts, setPluginDeviceState).
+        it('declares the camera again so connected clients get the list, once per change', async () => {
+            const { harness, socket } = openChannel();
+            await harness.getDevice('baby-1');
+            fakeDeviceManager.onDeviceDiscovered.mockClear();
+            answer(socket);
+            answer(socket);
+            expect(fakeDeviceManager.onDeviceDiscovered).toHaveBeenCalledTimes(1);
+            expect(lastDeclared()).toEqual({
+                ...declaredCamera(),
+                info: { model: 'Nanit Cam', manufacturer: 'Nanit', metadata: { soundtracks: names } },
+            });
+        });
+
+        it('keeps the list when the devices are synced again', async () => {
+            const { harness, socket } = openChannel();
+            await harness.getDevice('baby-1');
+            answer(socket);
+            fakeDeviceManager.onDevicesChanged.mockClear();
+            mockedAxios.get.mockResolvedValueOnce({ data: { babies: [{ uid: 'baby-1', name: 'Nursery', camera_uid: 'cam-1' }] } });
+            await harness.syncDevices(0);
+            const [{ devices }] = (fakeDeviceManager.onDevicesChanged.mock.calls as any[])[0];
+            expect(devices[0].info.metadata).toEqual({ soundtracks: names });
+            harness.closeAllControlChannels();
         });
     });
 
