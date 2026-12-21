@@ -538,7 +538,10 @@ class NanitControlChannel {
             // or a track running out), so read them now and then poll, the way
             // ha-nanit does.
             this.requestPlayback();
-            this.playbackPollId = setInterval(() => this.requestPlayback(), PLAYBACK_POLL_MS);
+            this.playbackPollId = setInterval(() => {
+                this.requestPlayback();
+                this.ensureSoundtracks();
+            }, PLAYBACK_POLL_MS);
         });
 
         ws.on('message', (raw) => this.handleFrame(raw));
@@ -643,6 +646,18 @@ class NanitControlChannel {
 
     requestSoundtracks() {
         this.send({ id: this.nextRequestId++, type: RequestType.GET_SOUNDTRACKS });
+    }
+
+    // The list read on connect is lost when it lands before Scrypted has created
+    // the device (a plugin reload), and re-declaring the devices replaces `info`,
+    // which carries it to HA. Without the list HA can neither offer, play nor
+    // stop a sound, so read it again whenever it is missing.
+    ensureSoundtracks() {
+        if (this.socket?.readyState !== WebSocket.OPEN)
+            return; // connect() asks as soon as it opens
+        const device = this.plugin.devices.get(this.babyUid) as NanitCameraDevice | undefined;
+        if (device && !(device.soundtracks.length && device.info?.metadata?.soundtracks?.length))
+            this.requestSoundtracks();
     }
 
     // ---- inbound frames ----
@@ -1434,6 +1449,8 @@ class NanitCameraPlugin extends ScryptedDeviceBase implements DeviceProvider, Se
                 : new NanitCameraDevice(this, nativeId);
 
             this.devices.set(nativeId, device);
+            if (device instanceof NanitCameraDevice)
+                this.controlChannels?.get(nativeId)?.ensureSoundtracks();
             // A night light created before its camera needs the camera's state
             // mirrored into it now, not on the next command.
             if (!nativeId.endsWith(NIGHTLIGHT_SUFFIX)) {
