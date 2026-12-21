@@ -206,6 +206,15 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
         await this.plugin.getControlChannel(this.nativeId)?.stopPlayback();
     }
 
+    // The Intercom interface's own library getter, so hosts can list and play
+    // the presets by name. An RPC result beats relying on the `soundtracks`
+    // property sync, which HA's device proxy does not carry for array
+    // properties (field probe 2026-12-20: the property reads None on the HA
+    // side while startIntercom matches against the same list on this side).
+    async getSoundtracks(): Promise<MediaObject[]> {
+        return this.soundtracks.map((track) => ({ name: track.filename }));
+    }
+
     // ---- state fed by the cloud control channel ----
 
     onSensorData(sensor: SensorDatum) {
