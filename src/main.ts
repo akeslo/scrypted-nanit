@@ -12,6 +12,10 @@ const { log, deviceManager, mediaManager } = sdk;
 // The cloud control relay closes an idle socket at ~96s; every client keepalives
 // with Message{type: 0} every 15-25s (verified 2026-12-20, docs/nanit-api-findings.md §3).
 const CONTROL_KEEPALIVE_MS = 20000;
+const CONTROL_RESPONSE_TIMEOUT_MS = 10000;
+const PLAYBACK_POLL_MS = 30000;
+// Waits before each GET_PLAYBACK that confirms a start or stop.
+const PLAYBACK_CONFIRM_DELAYS_MS = [0, 1000, 2000, 4000];
 // Reconnect backoff for the control channel, matching the event socket's.
 const CONTROL_RECONNECT_MS = 30000;
 // nativeId suffix of the per-camera Light-type night light device.
@@ -194,16 +198,18 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
         );
         if (match) {
             this.console.log('Intercom: playing Nanit soundtrack ' + match.filename);
-            this.running = true;
-            await this.plugin.getControlChannel(this.nativeId)?.startPlayback(match);
+            await this.requireControlChannel().startPlayback(match);
             return;
         }
         this.console.log('Intercom requested but not supported by this camera');
     }
 
+    // Ends two-way talk, which this camera does not carry, so there is nothing to
+    // stop. It must NOT stop the sound machine: Scrypted's WebRTC plugin calls
+    // stopIntercom() on every Intercom device whenever a live view ends, so
+    // opening or closing a dashboard would silence the white noise. The sound
+    // machine is stopped with StartStop.stop().
     async stopIntercom(): Promise<void> {
-        this.running = false;
-        await this.plugin.getControlChannel(this.nativeId)?.stopPlayback();
     }
 
     // The Intercom interface's own library getter, so hosts can list and play
@@ -267,11 +273,14 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
         // Mirror the current track into the synced `info` metadata for HA,
         // which does not carry `lastTrack` (not a descriptor property; see
         // the soundtrack mirror in handleResponse).
+        const nowPlaying = playback.current?.filename ?? null;
+        if (this.info?.metadata?.nowPlaying === nowPlaying)
+            return; // the poll repeats itself; do not push an unchanged `info`
         this.info = {
             ...(this.info || {}),
             metadata: {
                 ...(this.info?.metadata || {}),
-                nowPlaying: playback.current?.filename ?? null,
+                nowPlaying,
             },
         };
     }
@@ -337,14 +346,21 @@ class NanitCameraDevice extends ScryptedDeviceBase implements Intercom, Camera, 
 
     // StartStop.start() takes no arguments; the optional track lets scripts
     // and the intercom path name one explicitly.
+    // `running` is never set here: only the camera's own playback state sets it
+    // (onPlaybackState), and both calls reject when the camera does not confirm.
     async start(track?: Soundtrack): Promise<void> {
-        this.running = true;
-        await this.plugin.getControlChannel(this.nativeId)?.startPlayback(this.pickTrack(track));
+        await this.requireControlChannel().startPlayback(this.pickTrack(track));
     }
 
     async stop(): Promise<void> {
-        this.running = false;
-        await this.plugin.getControlChannel(this.nativeId)?.stopPlayback();
+        await this.requireControlChannel().stopPlayback();
+    }
+
+    private requireControlChannel(): NanitControlChannel {
+        const channel = this.plugin.getControlChannel(this.nativeId!);
+        if (!channel)
+            throw new Error('Nanit control channel is not connected');
+        return channel;
     }
 
     // ---- reboot (the app's Settings > Advanced > Reboot camera) ----
@@ -466,6 +482,14 @@ class NanitControlChannel {
     private keepaliveId: NodeJS.Timeout | null = null;
     private reconnectId: NodeJS.Timeout | null = null;
     private discarded = false;
+    private playbackPollId: NodeJS.Timeout | null = null;
+    // Bumped by every start/stop, so a newer command ends an older one's readback.
+    private playbackCommand = 0;
+    private pending = new Map<number, {
+        resolve: (response: ControlResponse) => void;
+        reject: (err: Error) => void;
+        timeout: NodeJS.Timeout;
+    }>();
 
     constructor(private plugin: NanitCameraPlugin, public babyUid: string, public cameraUid: string) {
     }
@@ -510,6 +534,11 @@ class NanitControlChannel {
             // night light entity stays unknown until someone toggles it.
             this.send({ id: this.nextRequestId++, type: RequestType.GET_CONTROL, getControl: true });
             this.send({ id: this.nextRequestId++, type: RequestType.GET_SOUNDTRACKS });
+            // The camera does not push playback changes (made in the Nanit app,
+            // or a track running out), so read them now and then poll, the way
+            // ha-nanit does.
+            this.requestPlayback();
+            this.playbackPollId = setInterval(() => this.requestPlayback(), PLAYBACK_POLL_MS);
         });
 
         ws.on('message', (raw) => this.handleFrame(raw));
@@ -552,15 +581,60 @@ class NanitControlChannel {
         this.send({ id: this.nextRequestId++, type: RequestType.PUT_SETTINGS, settings: { micMuteOn } });
     }
 
-    startPlayback(track: Soundtrack, duration = 86400) {
-        this.send({
-            id: this.nextRequestId++, type: RequestType.PUT_PLAYBACK,
-            playback: { status: PlaybackStatus.STARTED, duration, track },
+    // Sends a request and waits for the camera's answer. Rejects on a non-200
+    // status, on silence and when the socket is not open or goes away.
+    private request(request: Omit<ControlRequest, 'id'>): Promise<ControlResponse> {
+        const name = RequestType[request.type];
+        const socket = this.socket;
+        if (!socket || socket.readyState !== WebSocket.OPEN)
+            return Promise.reject(new Error('Nanit ' + name + ' failed: control channel is not connected'));
+        const id = this.nextRequestId++;
+        return new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => {
+                this.pending.delete(id);
+                reject(new Error('Nanit ' + name + ' failed: no answer from the camera'));
+            }, CONTROL_RESPONSE_TIMEOUT_MS);
+            this.pending.set(id, { resolve, reject, timeout });
+            this.send({ ...request, id });
         });
     }
 
-    stopPlayback() {
-        this.send({ id: this.nextRequestId++, type: RequestType.PUT_PLAYBACK, playback: { status: PlaybackStatus.STOPPED } });
+    private rejectPending(reason: string) {
+        for (const { reject, timeout } of this.pending.values()) {
+            clearTimeout(timeout);
+            reject(new Error(reason));
+        }
+        this.pending.clear();
+    }
+
+    // Resolve only once GET_PLAYBACK reports the wanted state: a 200 to
+    // PUT_PLAYBACK carries no playback state, so it does not prove sound.
+    async startPlayback(track: Soundtrack, duration = 86400): Promise<void> {
+        await this.setPlayback({ status: PlaybackStatus.STARTED, duration, track });
+    }
+
+    async stopPlayback(): Promise<void> {
+        await this.setPlayback({ status: PlaybackStatus.STOPPED });
+    }
+
+    private async setPlayback(playback: PlaybackState): Promise<void> {
+        const command = ++this.playbackCommand;
+        await this.request({ type: RequestType.PUT_PLAYBACK, playback });
+        // The camera can take a moment to act, so early reads may be stale.
+        for (const delay of PLAYBACK_CONFIRM_DELAYS_MS) {
+            if (delay)
+                await new Promise((resolve) => setTimeout(resolve, delay));
+            if (command !== this.playbackCommand)
+                return;
+            const response = await this.request({ type: RequestType.GET_PLAYBACK });
+            if (command !== this.playbackCommand || response.playback?.status === playback.status)
+                return;
+        }
+        throw new Error('Nanit camera accepted ' + PlaybackStatus[playback.status!] + ' but does not report it');
+    }
+
+    requestPlayback() {
+        this.send({ id: this.nextRequestId++, type: RequestType.GET_PLAYBACK });
     }
 
     reboot() {
@@ -616,6 +690,16 @@ class NanitControlChannel {
 
     private handleResponse(response: ControlResponse) {
         const device = this.plugin.devices.get(this.babyUid) as NanitCameraDevice | undefined;
+        const pending = this.pending.get(response.requestId);
+        if (pending) {
+            this.pending.delete(response.requestId);
+            clearTimeout(pending.timeout);
+            if (response.statusCode === 200)
+                pending.resolve(response);
+            else
+                pending.reject(new Error('Nanit ' + RequestType[response.requestType] + ' failed: '
+                    + response.statusCode + (response.statusMessage ? ' ' + response.statusMessage : '')));
+        }
         if (response.statusCode !== 200) {
             this.plugin.console.log('Nanit control response ' + RequestType[response.requestType]
                 + ' -> ' + response.statusCode
@@ -649,6 +733,7 @@ class NanitControlChannel {
 
     private handleClose() {
         this.clearTimers();
+        this.rejectPending('Nanit control channel closed');
         if (this.discarded) {
             return;
         }
@@ -662,6 +747,10 @@ class NanitControlChannel {
     }
 
     private clearTimers() {
+        if (this.playbackPollId) {
+            clearInterval(this.playbackPollId);
+            this.playbackPollId = null;
+        }
         if (this.keepaliveId) {
             clearInterval(this.keepaliveId);
             this.keepaliveId = null;
@@ -678,6 +767,7 @@ class NanitControlChannel {
     discard() {
         this.discarded = true;
         this.clearTimers();
+        this.rejectPending('Nanit control channel closed');
         const ws = this.socket;
         this.socket = null;
         if (!ws) {

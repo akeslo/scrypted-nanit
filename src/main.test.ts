@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import axios from 'axios';
 import {
     NightLight,
@@ -1598,10 +1598,10 @@ describe('NanitControlChannel', () => {
         expect(socket.opts).toEqual({ headers: { Authorization: 'Bearer provider-token' } });
     });
 
-    it('seeds state on open: sensor transfer on, settings, control and soundtracks read', () => {
+    it('seeds state on open: sensor transfer on, settings, control, soundtracks and playback read', () => {
         const { socket } = openChannel();
         socket.__emit('open');
-        expect(socket.sentMessages).toHaveLength(4);
+        expect(socket.sentMessages).toHaveLength(5);
         const transfer = decodeMessage(socket.sentMessages[0]);
         expect(transfer.request?.type).toBe(RequestType.PUT_CONTROL);
         expect(transfer.request?.control?.sensorDataTransfer).toEqual({
@@ -1612,6 +1612,7 @@ describe('NanitControlChannel', () => {
         expect(decodeMessage(socket.sentMessages[2]).request?.type).toBe(RequestType.GET_CONTROL);
         expect(decodeMessage(socket.sentMessages[2]).request?.getControl).toBe(true);
         expect(decodeMessage(socket.sentMessages[3]).request?.type).toBe(RequestType.GET_SOUNDTRACKS);
+        expect(decodeMessage(socket.sentMessages[4]).request?.type).toBe(RequestType.GET_PLAYBACK);
     });
 
     it('keeps the socket alive with keepalives', () => {
@@ -1760,8 +1761,8 @@ describe('NanitControlChannel', () => {
         channel.setNightLightBrightness(80);
         channel.setVolume(40);
         channel.setMicMute(true);
-        channel.startPlayback({ type: 0, filename: 'Birds.wav' }, 300);
-        channel.stopPlayback();
+        channel.startPlayback({ type: 0, filename: 'Birds.wav' }, 300).catch(() => { });
+        channel.stopPlayback().catch(() => { });
         channel.reboot();
         channel.requestSoundtracks();
         const socket = createdSockets[0];
@@ -1774,6 +1775,97 @@ describe('NanitControlChannel', () => {
         expect(sent[5].playback.status).toBe(PlaybackStatus.STOPPED);
         expect(sent[6].reboot).toEqual({ force: true });
         expect(sent[7].type).toBe(RequestType.GET_SOUNDTRACKS);
+    });
+
+    describe('playback confirmation', () => {
+        beforeEach(() => { vi.useFakeTimers(); });
+        afterEach(() => { vi.useRealTimers(); });
+
+        // Answers the way the camera did in the field (2026-12-20): PUT_PLAYBACK
+        // draws a bare 200 "OK", only GET_PLAYBACK carries a playback state.
+        async function openCamera(states: PlaybackStatus[], putStatus = 200) {
+            const { harness, channel, socket } = openChannel();
+            const device: any = await harness.getDevice('baby-1');
+            const send = socket.send.bind(socket);
+            socket.send = (data: any) => {
+                send(data);
+                const request = decodeMessage(data).request;
+                if (request?.type !== RequestType.PUT_PLAYBACK && request?.type !== RequestType.GET_PLAYBACK) return;
+                const get = request.type === RequestType.GET_PLAYBACK;
+                const status = states.length > 1 && get ? states.shift()! : states[0];
+                socket.__emit('message', encodeMessage({
+                    type: 2,
+                    response: {
+                        requestId: request.id, requestType: request.type,
+                        statusCode: get ? 200 : putStatus, statusMessage: 'OK',
+                        ...(get ? { playback: { status } } : {}),
+                    },
+                }));
+            };
+            return { channel, socket, device };
+        }
+
+        it('sends STARTED on the wire (0 is not dropped) in the recorded format', async () => {
+            const { channel, socket } = await openCamera([PlaybackStatus.STARTED]);
+            await channel.startPlayback({ type: 0, filename: 'Birds.wav' }, 300);
+            // Message{type 1, request{id 100, type 20, playback(16){status 0, duration 300, track{0, name}}}}
+            expect(socket.sentMessages[0].toString('hex')).toBe(
+                '0801121b' + '0864' + '1014' + '820114' + '0800' + '10ac02' + '1a0d' + '0800' + '1209' + Buffer.from('Birds.wav').toString('hex'));
+        });
+
+        it('is running only once the camera reports STARTED', async () => {
+            const { channel, device } = await openCamera([PlaybackStatus.STOPPED, PlaybackStatus.STARTED]);
+            const started = channel.startPlayback({ type: 0, filename: 'Birds.wav' });
+            await vi.advanceTimersByTimeAsync(500);
+            expect(device.running).toBe(false);
+            await vi.advanceTimersByTimeAsync(1000);
+            await started;
+            expect(device.running).toBe(true);
+        });
+
+        it('rejects when the camera accepts the start but never plays', async () => {
+            const { channel, device } = await openCamera([PlaybackStatus.STOPPED]);
+            const result = expect(channel.startPlayback({ filename: 'Birds.wav' })).rejects.toThrow('does not report it');
+            await vi.advanceTimersByTimeAsync(10000);
+            await result;
+            expect(device.running).toBe(false);
+        });
+
+        it('rejects on a refusal, on silence and on a dropped socket', async () => {
+            const refused = await openCamera([PlaybackStatus.STOPPED], 403);
+            await expect(refused.channel.startPlayback({ filename: 'Birds.wav' })).rejects.toThrow('403');
+            expect(refused.device.running).toBeUndefined();
+
+            createdSockets.length = 0;
+            const { channel, socket } = openChannel();
+            const silent = expect(channel.startPlayback({ filename: 'Birds.wav' })).rejects.toThrow('no answer');
+            await vi.advanceTimersByTimeAsync(10000);
+            await silent;
+
+            const dropped = expect(channel.stopPlayback()).rejects.toThrow('closed');
+            socket.__emit('close');
+            await dropped;
+            channel.discard();
+        });
+
+        it('a stop overtakes a start that is still being confirmed', async () => {
+            const { channel, device } = await openCamera([PlaybackStatus.STOPPED]);
+            const started = channel.startPlayback({ filename: 'Birds.wav' });
+            await vi.advanceTimersByTimeAsync(100);
+            await channel.stopPlayback();
+            await vi.advanceTimersByTimeAsync(10000);
+            await expect(started).resolves.toBeUndefined();
+            expect(device.running).toBe(false);
+        });
+
+        it('polls playback so changes made in the Nanit app show up', async () => {
+            const { socket, device } = await openCamera([PlaybackStatus.STARTED]);
+            socket.__emit('open');
+            expect(device.running).toBe(true);
+            socket.sentMessages.length = 0;
+            await vi.advanceTimersByTimeAsync(30000);
+            expect(socket.sentMessages.map((m: any) => decodeMessage(m).request?.type)).toContain(RequestType.GET_PLAYBACK);
+        });
     });
 
     it('never opens a second channel for a live one', () => {
@@ -1888,12 +1980,10 @@ describe('NanitCameraDevice sound and controls', () => {
     it('start/stop drive the sound machine with a track pick order', async () => {
         const { device, channel } = await makeDevice();
         await device.start();
-        expect(device.running).toBe(true);
         expect(channel.startPlayback).toHaveBeenCalledWith({ type: 0, filename: 'White Noise.wav' });
 
         device.soundtracks = [{ type: 0, filename: 'Waves.wav' }];
         await device.stop();
-        expect(device.running).toBe(false);
         expect(channel.stopPlayback).toHaveBeenCalledTimes(1);
         await device.start();
         expect(channel.startPlayback).toHaveBeenLastCalledWith({ type: 0, filename: 'Waves.wav' });
@@ -1916,15 +2006,26 @@ describe('NanitCameraDevice sound and controls', () => {
         device.soundtracks = [{ type: 0, filename: 'White Noise.wav' }];
 
         await device.startIntercom({ url: 'http://ha/api/media/White%20Noise.wav', mimeType: 'audio/wav' } as any);
-        expect(device.running).toBe(true);
         expect(channel.startPlayback).toHaveBeenCalledWith({ type: 0, filename: 'White Noise.wav' });
 
         await device.startIntercom({ url: 'http://ha/api/media/some-tts.mp3', mimeType: 'audio/mpeg' } as any);
         expect(channel.startPlayback).toHaveBeenCalledTimes(1);
+    });
 
+    // Scrypted's WebRTC plugin calls stopIntercom() when any live view ends.
+    it('stopIntercom leaves the sound machine alone', async () => {
+        const { device, channel } = await makeDevice();
+        device.running = true;
         await device.stopIntercom();
-        expect(device.running).toBe(false);
-        expect(channel.stopPlayback).toHaveBeenCalledTimes(1);
+        expect(channel.stopPlayback).not.toHaveBeenCalled();
+        expect(device.running).toBe(true);
+    });
+
+    it('start and stop reject without a control channel', async () => {
+        const { device } = await makeDevice(false);
+        await expect(device.start()).rejects.toThrow('not connected');
+        await expect(device.stop()).rejects.toThrow('not connected');
+        expect(device.running).toBeUndefined();
     });
 
     it('sensor pushes map to temperature, humidity, motion and sound', async () => {

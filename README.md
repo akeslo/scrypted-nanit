@@ -79,12 +79,15 @@ down login, streaming or snapshots.
   optimistically updated and corrected by the camera's echoes.
 - `StartStop`: the lullaby / sound machine (`PUT_PLAYBACK`), track order being
   an explicit track, then the last played one, then the first downloaded
-  soundtrack, then White Noise.
+  soundtrack, then White Noise. `running` comes only from the camera's own
+  playback state (read on connect, after each command and every 30 s); a start
+  or stop the camera does not confirm is an error.
 - `Intercom`: HA's scrypted integration turns an Intercom device into a speaker
   media_player. Two-way talk itself has no verified carrier (PUT_AUDIO_STREAMING
   never answered; a WebRTC sendrecv audio offer answered only a bare 200), so
   `startIntercom` plays a Nanit soundtrack when the media names one and
-  no-ops otherwise.
+  no-ops otherwise. `stopIntercom` does not stop the sound machine:
+  Scrypted calls it whenever a live view ends. Use `StartStop.stop()` for that.
 - The `Reboot` interface: HA shows it as a disabled-by-default Restart button
   (`PUT_REBOOT`).
 - A Light-type companion device per camera (`<name> Night Light`) carrying the
