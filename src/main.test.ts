@@ -1755,8 +1755,9 @@ describe('NanitControlChannel', () => {
     });
 
     it('sends the control commands the device methods use', async () => {
-        const { harness, channel } = openChannel();
+        const { harness, channel, socket: opened } = openChannel();
         await harness.getDevice('baby-1');
+        opened.sentMessages.length = 0; // the new device asks for its sounds
         channel.setNightLight(true);
         channel.setNightLightBrightness(80);
         channel.setVolume(40);
@@ -1786,6 +1787,7 @@ describe('NanitControlChannel', () => {
         async function openCamera(states: PlaybackStatus[], putStatus = 200) {
             const { harness, channel, socket } = openChannel();
             const device: any = await harness.getDevice('baby-1');
+            socket.sentMessages.length = 0; // the new device asks for its sounds
             const send = socket.send.bind(socket);
             socket.send = (data: any) => {
                 send(data);
@@ -1808,9 +1810,9 @@ describe('NanitControlChannel', () => {
         it('sends STARTED on the wire (0 is not dropped) in the recorded format', async () => {
             const { channel, socket } = await openCamera([PlaybackStatus.STARTED]);
             await channel.startPlayback({ type: 0, filename: 'Birds.wav' }, 300);
-            // Message{type 1, request{id 100, type 20, playback(16){status 0, duration 300, track{0, name}}}}
+            // Message{type 1, request{id 101, type 20, playback(16){status 0, duration 300, track{0, name}}}}
             expect(socket.sentMessages[0].toString('hex')).toBe(
-                '0801121b' + '0864' + '1014' + '820114' + '0800' + '10ac02' + '1a0d' + '0800' + '1209' + Buffer.from('Birds.wav').toString('hex'));
+                '0801121b' + '0865' + '1014' + '820114' + '0800' + '10ac02' + '1a0d' + '0800' + '1209' + Buffer.from('Birds.wav').toString('hex'));
         });
 
         it('is running only once the camera reports STARTED', async () => {
@@ -1865,6 +1867,50 @@ describe('NanitControlChannel', () => {
             socket.sentMessages.length = 0;
             await vi.advanceTimersByTimeAsync(30000);
             expect(socket.sentMessages.map((m: any) => decodeMessage(m).request?.type)).toContain(RequestType.GET_PLAYBACK);
+        });
+    });
+
+    describe('soundtrack list recovery', () => {
+        const names = ['White Noise.wav', 'Birds.wav'];
+        const answer = (socket: any) => socket.__emit('message', encodeMessage({
+            type: 2,
+            response: {
+                requestId: 1, requestType: RequestType.GET_SOUNDTRACKS, statusCode: 200,
+                soundtracks: names.map((filename) => ({ type: 0, filename })),
+            },
+        }));
+        const requests = (socket: any) => socket.sentMessages
+            .filter((m: any) => decodeMessage(m).request?.type === RequestType.GET_SOUNDTRACKS).length;
+
+        it('asks again when the first list arrived before the device existed', async () => {
+            const { harness, socket } = openChannel();
+            answer(socket);
+            const device: any = await harness.getDevice('baby-1');
+            expect(device.soundtracks).toEqual([]);
+            expect(requests(socket)).toBe(1);
+            answer(socket);
+            expect(device.info.metadata.soundtracks).toEqual(names);
+        });
+
+        it('restores the list after re-declaring the devices replaced info, then stops asking', async () => {
+            vi.useFakeTimers();
+            try {
+                const { harness, socket } = openChannel();
+                socket.__emit('open');
+                const device: any = await harness.getDevice('baby-1');
+                answer(socket);
+                device.info = { model: 'Nanit Cam', manufacturer: 'Nanit' };
+                socket.sentMessages.length = 0;
+                await vi.advanceTimersByTimeAsync(30000);
+                expect(requests(socket)).toBe(1);
+                answer(socket);
+                expect(device.info).toEqual({ model: 'Nanit Cam', manufacturer: 'Nanit', metadata: { soundtracks: names } });
+                socket.sentMessages.length = 0;
+                await vi.advanceTimersByTimeAsync(60000);
+                expect(requests(socket)).toBe(0);
+            } finally {
+                vi.useRealTimers();
+            }
         });
     });
 
