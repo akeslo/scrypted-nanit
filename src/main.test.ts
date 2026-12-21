@@ -1686,6 +1686,24 @@ describe('NanitControlChannel', () => {
         expect(device.soundtracks).toEqual([{ type: 0, filename: 'White Noise.wav' }, { type: 0, filename: 'Waves.wav' }]);
     });
 
+    it('lists its soundtracks for the intercom library', async () => {
+        const { harness, socket } = openChannel();
+        const device: any = await harness.getDevice('baby-1');
+        socket.__emit('message', encodeMessage({
+            type: 2,
+            response: {
+                requestId: 103,
+                requestType: RequestType.GET_SOUNDTRACKS,
+                statusCode: 200,
+                soundtracks: [{ type: 0, filename: 'White Noise.wav' }, { type: 0, filename: 'Waves.wav' }],
+            },
+        }));
+        expect(await device.getSoundtracks()).toEqual([
+            { name: 'White Noise.wav' },
+            { name: 'Waves.wav' },
+        ]);
+    });
+
     it('logs a non-200 response without touching device state', async () => {
         const { harness, socket, consoleLog } = { ...createControlHarness(), socket: undefined as any };
         harness.cameraUids.set('baby-1', 'cam-1');
